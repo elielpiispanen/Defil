@@ -961,14 +961,20 @@ export class DefiladeSim {
     };
 
     // 1A. Anti-Drone Net corridors over OPFOR NE highway supply segments
+    //     Candidates come from the defense plan's fortPlan (drone nets over rear supply roads)
     let droneNetBudget = Math.max(0, Math.floor(this.enemyFortifyCharges.drone_net || 0));
-    const roadNetCandidates: Array<[number, number, number, number]> = [
-      [4380, 2020, 4640, 1760],
-      [4760, 1640, 5020, 1380],
-      [4020, 2380, 4280, 2120],
-      [5120, 1280, 5360, 1040],
-      [3520, 1740, 3780, 1480],
-    ];
+    const roadNetCandidates: Array<[number, number, number, number]> = this.defensePlan
+      ? this.defensePlan.fortPlan
+          .filter((i) => i.kind === 'drone_net')
+          .sort((a, b) => b.priority - a.priority)
+          .map((i) => [i.x - 80, i.y - 56, i.x + 80, i.y + 56] as [number, number, number, number])
+      : [
+          [4380, 2020, 4640, 1760],
+          [4760, 1640, 5020, 1380],
+          [4020, 2380, 4280, 2120],
+          [5120, 1280, 5360, 1040],
+          [3520, 1740, 3780, 1480],
+        ];
     for (const [x1, y1, x2, y2] of roadNetCandidates) {
       if (droneNetBudget <= 0) break;
       if (addOpforSegment('drone_net', x1, y1, x2, y2)) {
@@ -977,14 +983,19 @@ export class DefiladeSim {
     }
     this.enemyFortifyCharges.drone_net = droneNetBudget;
 
-    // 1B. Dragon's Teeth barriers across NE road approaches
+    // 1B. Dragon's Teeth barriers across NE road approaches (armor chokepoints from fortPlan)
     let teethBudget = Math.max(0, Math.floor(this.enemyFortifyCharges.dragons_teeth || 0));
-    const teethCandidates: Array<[number, number, number, number]> = [
-      [4140, 2120, 4260, 2240],
-      [3680, 1700, 3800, 1820],
-      [4520, 2660, 4640, 2780],
-      [4620, 1620, 4740, 1740],
-    ];
+    const teethCandidates: Array<[number, number, number, number]> = this.defensePlan
+      ? this.defensePlan.fortPlan
+          .filter((i) => i.kind === 'dragons_teeth')
+          .sort((a, b) => b.priority - a.priority)
+          .map((i) => [i.x, i.y, i.x2 ?? i.x, i.y2 ?? i.y] as [number, number, number, number])
+      : [
+          [4140, 2120, 4260, 2240],
+          [3680, 1700, 3800, 1820],
+          [4520, 2660, 4640, 2780],
+          [4620, 1620, 4740, 1740],
+        ];
     for (const [x1, y1, x2, y2] of teethCandidates) {
       if (teethBudget <= 0) break;
       if (addOpforSegment('dragons_teeth', x1, y1, x2, y2)) {
@@ -1031,14 +1042,19 @@ export class DefiladeSim {
     }
     this.enemyFortifyCharges.pillbox = pillboxBudget;
 
-    // 1D. Auto-Fire MG Nests facing SW
+    // 1D. Auto-Fire MG Nests facing SW (at the best-coverage slot per fortPlan)
     let mgBudget = Math.max(0, Math.floor(this.enemyFortifyCharges.mg_nest || 0));
-    const mgCandidates: Vec2[] = [
-      { x: 4220, y: 2360 },
-      { x: 3860, y: 1780 },
-      { x: 4580, y: 2860 },
-      { x: 4720, y: 1860 },
-    ];
+    const mgCandidates: Vec2[] = this.defensePlan
+      ? this.defensePlan.fortPlan
+          .filter((i) => i.kind === 'mg_nest')
+          .sort((a, b) => b.priority - a.priority)
+          .map((i) => ({ x: i.x, y: i.y }))
+      : [
+          { x: 4220, y: 2360 },
+          { x: 3860, y: 1780 },
+          { x: 4580, y: 2860 },
+          { x: 4720, y: 1860 },
+        ];
     for (const pt of mgCandidates) {
       if (mgBudget <= 0) break;
       if (!canBuildAt(pt.x, pt.y)) continue;
@@ -1090,12 +1106,17 @@ export class DefiladeSim {
     this.enemyFortifyCharges.sandbag = sandbagBudget;
 
     let wireBudget = Math.max(0, Math.floor(this.enemyFortifyCharges.barbed_wire || 0));
-    const wireCandidates: Array<[number, number, number, number]> = [
-      [3940, 2260, 4080, 2400],
-      [3480, 1860, 3620, 2000],
-      [4360, 2860, 4500, 3000],
-      [4640, 1960, 4780, 2100],
-    ];
+    const wireCandidates: Array<[number, number, number, number]> = this.defensePlan
+      ? this.defensePlan.fortPlan
+          .filter((i) => i.kind === 'wire')
+          .sort((a, b) => b.priority - a.priority)
+          .map((i) => [i.x, i.y, i.x2 ?? i.x, i.y2 ?? i.y] as [number, number, number, number])
+      : [
+          [3940, 2260, 4080, 2400],
+          [3480, 1860, 3620, 2000],
+          [4360, 2860, 4500, 3000],
+          [4640, 1960, 4780, 2100],
+        ];
     for (const [x1, y1, x2, y2] of wireCandidates) {
       if (wireBudget <= 0) break;
       if (addOpforSegment('barbed_wire', x1, y1, x2, y2)) wireBudget--;
@@ -1159,6 +1180,7 @@ export class DefiladeSim {
               covers: this.covers,
               contactPos: this.map.playerHq,
               occupancyOf,
+              coverById: this.getCoverById(),
               filterSlot: (sp) => sp.tier <= maxDepth,
             },
             maxGarrDist
@@ -6671,7 +6693,24 @@ export class DefiladeSim {
     this.spMonitor.reset(this.defensePlan);
     this.caManager.reset();
     this.garrisonPicker.clear();
+    this.caView = null;
   }
+
+  private coverByIdCache: Map<string, CoverObject> | null = null;
+  private coverByIdSource: CoverObject[] | null = null;
+
+  /** Id→cover index; rebuilt lazily when the covers array is replaced or grows. */
+  private getCoverById(): Map<string, CoverObject> {
+    if (!this.coverByIdCache || this.coverByIdSource !== this.covers || this.coverByIdCache.size !== this.covers.length) {
+      const map = new Map<string, CoverObject>();
+      for (const c of this.covers) map.set(c.id, c);
+      this.coverByIdCache = map;
+      this.coverByIdSource = this.covers;
+    }
+    return this.coverByIdCache;
+  }
+
+  private caView: CounterattackView | null = null;
 
   private spStateMap(): Map<string, StrongpointState> {
     const states = new Map<string, StrongpointState>();
@@ -6689,12 +6728,20 @@ export class DefiladeSim {
   }
 
   private buildCaView(): CounterattackView {
-    return {
+    if (this.caView && this.caView.units === this.units && this.caView.covers === this.covers) return this.caView;
+    const sim = this;
+    this.caView = {
       units: this.units,
       covers: this.covers,
-      playing: this.phase === 'playing',
-      posture: this.enemyPosture,
-      caAggression: this.enemyCaAggression,
+      get playing() {
+        return sim.phase === 'playing';
+      },
+      get posture() {
+        return sim.enemyPosture;
+      },
+      get caAggression() {
+        return sim.enemyCaAggression;
+      },
       localPower: (team, x, y, radius) => {
         let pw = 0;
         for (const u of this.units) {
@@ -6711,6 +6758,7 @@ export class DefiladeSim {
       log: (text) => this.logBattleEvent('position', text, 'enemy'),
       alert: (text) => this.setAlert(text),
     };
+    return this.caView;
   }
 
   private strongpointSnapshot(sp: Strongpoint): StrongpointSnapshot {
@@ -6721,8 +6769,9 @@ export class DefiladeSim {
     let weightedTotal = 0;
     let hasDefender = false;
 
+    const coverById = this.getCoverById();
     for (const coverId of sp.keyCoverIds) {
-      const c = this.covers.find((x) => x.id === coverId);
+      const c = coverById.get(coverId);
       if (!c || c.destroyed || c.hp <= 0) continue;
       const isTrench = c.kind === 'trench';
       const weight = isTrench
@@ -6827,11 +6876,12 @@ export class DefiladeSim {
     const plan = this.defensePlan;
     if (!plan || !this.lastKnownContact) return;
     const occupancyOf = this.makeOccupancyFn();
+    const coverById = this.getCoverById();
     for (const u of this.units) {
       if (u.team !== 'enemy' || !u.garrisonedInId || u.routed || u.posture !== 'garrisoned') continue;
       const staggerKey = u.id.charCodeAt(u.id.length - 1) || 0;
       if ((staggerKey + Math.floor(this.elapsedSec)) % 2 !== 0) continue;
-      const b = this.covers.find((c) => c.id === u.garrisonedInId);
+      const b = coverById.get(u.garrisonedInId);
       if (!b || b.hp < b.maxHp * 0.35) continue;
 
       let slot = null;
@@ -6861,7 +6911,13 @@ export class DefiladeSim {
       const pick = this.garrisonPicker.pick(
         u,
         plan,
-        { now: this.elapsedSec, covers: this.covers, contactPos: this.lastKnownContact, occupancyOf },
+        {
+          now: this.elapsedSec,
+          covers: this.covers,
+          contactPos: this.lastKnownContact,
+          occupancyOf,
+          coverById,
+        },
         700
       );
       if (pick && pick.score > currentScore * 1.25) {

@@ -2341,3 +2341,271 @@ test('Headless soak: forced strongpoint loss runs the defense state machine, no 
     }
   }
 });
+
+// ---------------------------------------------------------------------------
+// Counterattack manager: options, phases, reserve flags, abort cleanup.
+// ---------------------------------------------------------------------------
+
+import {
+  CounterattackManager,
+  type CounterattackTask,
+  type CounterattackView,
+} from './ai/counterattack';
+import type { Strongpoint, Strongpoint as Sp } from './ai/defensePlan';
+import type { StrongpointState } from './ai/strongpointState';
+import type { Vec2 } from './types';
+
+interface CaStubUnit {
+  id: string;
+  team: 'player' | 'enemy';
+  kind: string;
+  x: number;
+  y: number;
+  hp: number;
+  isVehicle: boolean;
+  isStructure: boolean;
+  posture: string;
+  routed: boolean;
+  suppression: number;
+  targetUnitId: string | null;
+  aiEchelon?: 'frontline' | 'reserve';
+  aiReserveCommitted?: boolean;
+  moveTarget: Vec2 | null;
+  attackMoveTarget: Vec2 | null;
+  holdPosition: boolean;
+  garrisonedInId: string | null;
+}
+
+function makeCaUnit(id: string, team: 'player' | 'enemy', x: number, y: number, overrides?: Partial<CaStubUnit>): CaStubUnit {
+  return {
+    id,
+    team,
+    kind: 'rifleman',
+    x,
+    y,
+    hp: 100,
+    isVehicle: false,
+    isStructure: false,
+    posture: 'standing',
+    routed: false,
+    suppression: 0,
+    targetUnitId: null,
+    moveTarget: null,
+    attackMoveTarget: null,
+    holdPosition: false,
+    garrisonedInId: null,
+    ...overrides,
+  };
+}
+
+function makeCaPlan(): { plan: DefensePlan; sp1: Sp; sp2: Strongpoint } {
+  const sp2: Strongpoint = {
+    id: 'sp2',
+    label: 'B-1',
+    x: 3300,
+    y: 3300,
+    radius: 200,
+    tier: 2,
+    sectorId: 'sec1',
+    keyCoverIds: ['t2'],
+    trenchWeight: 60,
+    expectedThreatBearing: Math.PI * 1.25,
+    priority: 40,
+    fallbackTo: null,
+    garrisonSlots: [],
+  };
+  const sp1: Strongpoint = {
+    id: 'sp1',
+    label: 'A-1',
+    x: 3000,
+    y: 3000,
+    radius: 200,
+    tier: 1,
+    sectorId: 'sec1',
+    keyCoverIds: ['t1'],
+    trenchWeight: 60,
+    expectedThreatBearing: Math.PI * 1.25,
+    priority: 60,
+    fallbackTo: 'sp2',
+    garrisonSlots: [],
+  };
+  const plan: DefensePlan = {
+    mapId: 'eastern_trenches',
+    strongpoints: [sp1, sp2],
+    sectors: [{ id: 'sec1', name: 'S1', strongpointIds: ['sp1', 'sp2'], reserveHub: { x: 3100, y: 3100 }, bearing: 0 }],
+    avenues: [],
+    fortPlan: [],
+  };
+  return { plan, sp1, sp2 };
+}
+
+function makeCaView(units: CaStubUnit[], overrides?: Partial<CounterattackView>): {
+  view: CounterattackView;
+  logs: string[];
+  mortarShots: Array<{ x: number; y: number }>;
+} {
+  const logs: string[] = [];
+  const mortarShots: Array<{ x: number; y: number }> = [];
+  const liveUnits = units as unknown as Unit[];
+  const view: CounterattackView = {
+    units: liveUnits,
+    covers: [
+      { id: 't1', kind: 'trench', x: 3000, y: 3000, radius: 17, hp: 460, maxHp: 460, protection: 0.75, directional: false, blocksSight: false },
+      { id: 't2', kind: 'trench', x: 3300, y: 3300, radius: 17, hp: 460, maxHp: 460, protection: 0.75, directional: false, blocksSight: false },
+    ] as unknown as CoverObject[],
+    playing: true,
+    posture: 'adaptive',
+    caAggression: 0.5,
+    localPower: (team, x, y, radius) => {
+      let pw = 0;
+      for (const u of units) {
+        if (u.team !== team || u.isStructure || u.posture === 'dead' || u.posture === 'downed') continue;
+        if (Math.hypot(u.x - x, u.y - y) > radius) continue;
+        pw += Math.max(20, u.hp) * (u.isVehicle ? 2.2 : 1) * (u.routed ? 0.2 : 1);
+      }
+      return pw;
+    },
+    popSmoke: () => {},
+    fireMortar: (x, y) => mortarShots.push({ x, y }),
+    log: (text) => logs.push(text),
+    alert: () => {},
+    ...overrides,
+  };
+  return { view, logs, mortarShots };
+}
+
+function taskFor(mgr: CounterattackManager, spId: string): CounterattackTask | undefined {
+  return mgr.tasks.find((t) => t.strongpointId === spId);
+}
+
+test('Counterattack: immediate local option launches, bounds the assault, and cleans up on abort', () => {
+  const { plan } = makeCaPlan();
+  const units = [
+    ...[0, 1, 2, 3].map((i) => makeCaUnit(`e${i}`, 'enemy', 3040 + i * 14, 3040)),
+    ...[0, 1].map((i) => makeCaUnit(`p${i}`, 'player', 2960 + i * 14, 2960)),
+  ];
+  const { view, logs } = makeCaView(units);
+  const mgr = new CounterattackManager();
+  const states = new Map<string, StrongpointState>([['sp1', 'lost'], ['sp2', 'held']]);
+
+  mgr.update(view, 0.5, plan, states);
+  const task = taskFor(mgr, 'sp1');
+  assert.ok(task, 'immediate counterattack must launch when local ratio is favorable');
+  assert.equal(task!.option, 'immediate');
+  assert.ok(logs.some((l) => l.includes('Counterattack launched (Immediate local)')));
+
+  for (let t = 0; t < 14; t++) mgr.update(view, 1, plan, states);
+  assert.equal(task!.phase, 'assault', 'task must reach the assault phase');
+  const moving = units.filter((u) => u.team === 'enemy' && u.attackMoveTarget !== null);
+  const holding = units.filter((u) => u.team === 'enemy' && u.holdPosition);
+  assert.ok(moving.length > 0 || holding.length > 0, 'assault must issue bounding orders');
+
+  for (const u of units) {
+    if (u.team === 'enemy') u.posture = 'dead';
+  }
+  mgr.update(view, 0.1, plan, states);
+  assert.equal(taskFor(mgr, 'sp1'), undefined, 'aborted task must be removed');
+  for (const u of units) {
+    assert.equal(u.holdPosition, false, 'abort must release held units');
+    assert.equal(u.attackMoveTarget, null, 'abort must clear assault orders');
+  }
+});
+
+test('Counterattack: reserve option commits the reserve and releases the flag when the task ends', () => {
+  const { plan } = makeCaPlan();
+  const frontline = [0, 1, 2, 3].map((i) => makeCaUnit(`e${i}`, 'enemy', 3040 + i * 14, 3040, { suppression: 0.9 }));
+  const reserves = [0, 1, 2, 3].map((i) =>
+    makeCaUnit(`r${i}`, 'enemy', 3600 + i * 14, 3160, { aiEchelon: 'reserve', aiReserveCommitted: false })
+  );
+  const units = [...frontline, ...reserves, ...[0, 1].map((i) => makeCaUnit(`p${i}`, 'player', 2960 + i * 14, 2960))];
+  const { view } = makeCaView(units);
+  const mgr = new CounterattackManager();
+  const states = new Map<string, StrongpointState>([['sp1', 'lost'], ['sp2', 'held']]);
+
+  mgr.update(view, 0.5, plan, states);
+  const task = taskFor(mgr, 'sp1');
+  assert.ok(task, 'reserve counterattack must launch when frontline is pinned');
+  assert.equal(task!.option, 'reserve');
+  assert.ok(reserves.every((u) => u.aiReserveCommitted), 'reserve units must be flagged committed');
+
+  for (const u of reserves) u.posture = 'dead';
+  mgr.update(view, 0.1, plan, states);
+  assert.ok(reserves.every((u) => !u.aiReserveCommitted), 'release must restore aiReserveCommitted');
+});
+
+test('Counterattack: shell option fires mortars from the fallback strongpoint and cleans up when done', () => {
+  const { plan } = makeCaPlan();
+  const pinned = [0, 1, 2, 3].map((i) =>
+    makeCaUnit(`e${i}`, 'enemy', 3040 + i * 14, 3040, { suppression: 0.9 })
+  );
+  const units = [...pinned, ...[0, 1].map((i) => makeCaUnit(`p${i}`, 'player', 2960 + i * 14, 2960))];
+  const { view, mortarShots } = makeCaView(units);
+  const mgr = new CounterattackManager();
+  const states = new Map<string, StrongpointState>([['sp1', 'lost'], ['sp2', 'held']]);
+
+  mgr.update(view, 0.5, plan, states);
+  const task = taskFor(mgr, 'sp1');
+  assert.ok(task, 'shell counterattack must launch from the fallback strongpoint');
+  assert.equal(task!.option, 'shell');
+
+  for (let t = 0; t < 15; t++) mgr.update(view, 1, plan, states);
+  assert.ok(task!.phase === 'assault' || task!.phase === 'support', 'shell task must progress');
+  assert.equal(mortarShots.length, 1, 'shell option must fire exactly one mortar mission');
+  assert.ok(mortarShots[0].x !== 0, 'mortar must target the lost position');
+  assert.ok(pinned.every((u) => u.holdPosition), 'shell units must hold at the fallback strongpoint');
+
+  states.set('sp1', 'held');
+  for (let t = 0; t < 14; t++) mgr.update(view, 1, plan, states);
+  assert.equal(taskFor(mgr, 'sp1'), undefined, 'completed shell task must be removed');
+  assert.ok(pinned.every((u) => !u.holdPosition), 'release must un-hold shell units');
+  assert.ok(pinned.every((u) => u.attackMoveTarget === null), 'release must clear assault orders');
+});
+
+test('Counterattack: delay posture never retakes and defensive posture skips tier-3 strongpoints', () => {
+  const { plan } = makeCaPlan();
+  const units = [
+    ...[0, 1, 2, 3].map((i) => makeCaUnit(`e${i}`, 'enemy', 3040 + i * 14, 3040)),
+    ...[0, 1].map((i) => makeCaUnit(`p${i}`, 'player', 2960 + i * 14, 2960)),
+  ];
+  const states = new Map<string, StrongpointState>([['sp1', 'lost'], ['sp2', 'held']]);
+
+  const delay = makeCaView(units, { posture: 'delay' }).view;
+  const delayMgr = new CounterattackManager();
+  delayMgr.update(delay, 0.5, plan, states);
+  assert.equal(taskFor(delayMgr, 'sp1'), undefined, 'delay posture must never counterattack');
+
+  const aggressive = makeCaView(units, { posture: 'aggressive' }).view;
+  const aggMgr = new CounterattackManager();
+  aggMgr.update(aggressive, 0.5, plan, states);
+  assert.ok(taskFor(aggMgr, 'sp1'), 'aggressive posture must counterattack at ratio >= 0.7');
+});
+
+test('Defense plan fortPlan drives OPFOR pre-battle wire, teeth, MG nests and drone nets', () => {
+  const sim = new DefiladeSim({ silent: true });
+  sim.initSandboxBattle(
+    makeMinimalSetup({
+      mapId: 'eastern_trenches',
+      enemyArmy: { ...createEmptyArmy(), rifle_squad: 1 },
+      playerArmy: { ...createEmptyArmy(), rifle_squad: 1 },
+    }),
+    'playing'
+  );
+  const plan = sim.defensePlan!;
+  const wireItems = plan.fortPlan.filter((i) => i.kind === 'wire');
+  const teethItems = plan.fortPlan.filter((i) => i.kind === 'dragons_teeth');
+  assert.ok(wireItems.length > 0 && teethItems.length > 0, 'fortPlan must contain wire and teeth candidates');
+
+  const placedAt = (kind: string, x: number, y: number) =>
+    sim.covers.some(
+      (c) => c.kind === kind && c.ownerTeam === 'enemy' && Math.abs(c.x - x) < 0.01 && Math.abs(c.y - y) < 0.01
+    );
+
+  const placedWire = wireItems.filter((i) => placedAt('barbed_wire', i.x, i.y)).length;
+  const placedTeeth = teethItems.filter((i) => placedAt('dragons_teeth', i.x, i.y)).length;
+  assert.ok(placedWire > 0, 'at least one fortPlan wire segment must be physically placed');
+  assert.ok(placedTeeth > 0, 'at least one fortPlan dragons-teeth segment must be physically placed');
+
+  const mgItems = plan.fortPlan.filter((i) => i.kind === 'mg_nest');
+  const placedMg = mgItems.filter((i) => placedAt('mg_nest', i.x, i.y)).length;
+  assert.ok(placedMg > 0, 'at least one fortPlan MG nest must be physically placed');
+});

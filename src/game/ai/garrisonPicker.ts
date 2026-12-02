@@ -54,6 +54,8 @@ export interface PickContext {
   contactPos: { x: number; y: number } | null;
   /** Live occupant count per cover id (reserved seats are added internally). */
   occupancyOf: (coverId: string) => number;
+  /** Optional id→cover index; avoids O(slots × covers) scans in hot paths. */
+  coverById?: Map<string, CoverObject>;
   /** Optional strongpoint-level filter (e.g. defense-depth tier caps). */
   filterSlot?: (sp: { tier: 1 | 2 | 3 }, slot: GarrisonSlot) => boolean;
 }
@@ -115,7 +117,7 @@ export class GarrisonPicker {
     for (const sp of plan.strongpoints) {
       for (const slot of sp.garrisonSlots) {
         if (ctx.filterSlot && !ctx.filterSlot(sp, slot)) continue;
-        const cover = ctx.covers.find((c) => c.id === slot.coverId);
+        const cover = ctx.coverById ? ctx.coverById.get(slot.coverId) : ctx.covers.find((c) => c.id === slot.coverId);
         if (!cover || cover.destroyed || cover.hp <= 0) continue;
         const travel = dist(unit.x, unit.y, slot.x, slot.y);
         if (travel > maxTravel) continue;

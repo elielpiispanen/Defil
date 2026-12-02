@@ -19,6 +19,10 @@ export interface CounterattackTask {
   initialStrength: number;
   supportFired: boolean;
   reassertTimer: number;
+  /** Units flagged aiReserveCommitted by this task (cleared on release). */
+  markedReserveIds: string[];
+  /** Which half of the task force is currently bounding (assault alternation). */
+  boundGroup: 0 | 1;
 }
 
 /** Structural view of the simulation the manager needs (keeps this module headless-testable). */
@@ -157,9 +161,34 @@ export class CounterattackManager {
     for (const task of [...this.tasks]) {
       this.updateTask(view, dt, plan, states, task);
     }
-    this.tasks = this.tasks.filter(
-      (t) => t.phase !== 'abort' && !(t.phase === 'consolidate' && t.phaseTimer >= CONSOLIDATE_SEC)
+    const finished = this.tasks.filter(
+      (t) => t.phase === 'abort' || (t.phase === 'consolidate' && t.phaseTimer >= CONSOLIDATE_SEC)
     );
+    for (const task of finished) {
+      this.releaseTask(view, task);
+    }
+    this.tasks = this.tasks.filter((t) => !finished.includes(t));
+  }
+
+  /** Clears all orders and flags a task placed on its units (abort or completion). */
+  private releaseTask(view: CounterattackView, task: CounterattackTask): void {
+    for (const id of task.unitIds) {
+      const u = view.units.find((x) => x.id === id);
+      if (!u) continue;
+      u.holdPosition = false;
+      u.attackMoveTarget = null;
+    }
+    const stillMarked = new Set<string>();
+    for (const other of this.tasks) {
+      if (other === task || other.phase === 'abort') continue;
+      for (const id of other.markedReserveIds) stillMarked.add(id);
+    }
+    for (const id of task.markedReserveIds) {
+      if (stillMarked.has(id)) continue;
+      const u = view.units.find((x) => x.id === id);
+      if (u) u.aiReserveCommitted = false;
+    }
+    task.markedReserveIds = [];
   }
 
   private tryLaunch(view: CounterattackView, plan: DefensePlan, states: Map<string, StrongpointState>): void {
@@ -208,6 +237,8 @@ export class CounterattackManager {
     if (option === 'immediate') {
       unitIds = this.pickImmediateUnits(view, plan, sp);
       if (unitIds.length === 0) return null;
+      // Stage short of the objective, on the line between the strongpoint and the target
+      stagePos = { x: (sp.x + target.pos.x) * 0.5, y: (sp.y + target.pos.y) * 0.5 };
     } else if (option === 'reserve') {
       unitIds = this.pickReserveUnits(view, plan, sp);
       if (unitIds.length === 0) return null;
@@ -220,8 +251,20 @@ export class CounterattackManager {
     } else {
       const fb = sp.fallbackTo ? spById(plan, sp.fallbackTo) : null;
       if (!fb) return null;
-      unitIds = this.pickImmediateUnits(view, plan, sp, 700);
+      unitIds = this.pickFallbackUnits(view, plan, sp, 700);
       stagePos = { x: fb.x, y: fb.y };
+      // Shell may run with no available ground force: it is a standoff fire mission.
+    }
+
+    const markedReserveIds: string[] = [];
+    if (option === 'reserve') {
+      for (const id of unitIds) {
+        const u = view.units.find((x) => x.id === id);
+        if (u) {
+          u.aiReserveCommitted = true;
+          markedReserveIds.push(id);
+        }
+      }
     }
 
     return {
@@ -237,6 +280,8 @@ export class CounterattackManager {
       initialStrength: taskPower(view, unitIds),
       supportFired: false,
       reassertTimer: 0,
+      markedReserveIds,
+      boundGroup: 0,
     };
   }
 
@@ -291,6 +336,32 @@ export class CounterattackManager {
     return ids;
   }
 
+  /**
+   * Shell survivors: local units fall back to the fallback strongpoint even while
+   * suppressed or engaged — suppression only disqualifies offensive pickers.
+   */
+  private pickFallbackUnits(
+    view: CounterattackView,
+    plan: DefensePlan,
+    sp: Strongpoint,
+    radius = IMMEDIATE_RADIUS
+  ): string[] {
+    const spSector = plan.sectors.find((s) => s.strongpointIds.includes(sp.id));
+    const ids: string[] = [];
+    for (const u of view.units) {
+      if (u.team !== 'enemy' || u.isStructure || u.routed) continue;
+      if (u.posture === 'dead' || u.posture === 'downed' || u.posture === 'garrisoned') continue;
+      if (dist(u.x, u.y, sp.x, sp.y) > radius) continue;
+      if (spSector) {
+        const uSector = this.unitSectorId(plan, u);
+        if (uSector && this.sectorDistance(plan, spSector.id, uSector) > 1) continue;
+      }
+      ids.push(u.id);
+      if (ids.length >= 8) break;
+    }
+    return ids;
+  }
+
   private pickReserveUnits(view: CounterattackView, plan: DefensePlan, sp: Strongpoint): string[] {
     const sector = plan.sectors.find((s) => s.strongpointIds.includes(sp.id));
     const hub = sector?.reserveHub ?? { x: sp.x, y: sp.y };
@@ -319,11 +390,19 @@ export class CounterattackManager {
     const strengthRatio = taskPower(view, task.unitIds) / Math.max(1, task.initialStrength);
     const spState = states.get(task.strongpointId) ?? 'held';
     const sp = spById(plan, task.strongpointId);
-    const enemyLocal = view.localPower('enemy', task.targetPos.x, task.targetPos.y, IMMEDIATE_RADIUS);
-    const playerLocal = view.localPower('player', task.targetPos.x, task.targetPos.y, IMMEDIATE_RADIUS);
+    // Stand-off options (reserve staging, shell) measure the local ratio around their own
+    // force, not the objective — being outmatched at the objective is exactly when they run.
+    const ratioPos = task.option === 'immediate' ? task.targetPos : this.taskCentroid(view, task, task.targetPos);
+    const enemyLocal = view.localPower('enemy', ratioPos.x, ratioPos.y, IMMEDIATE_RADIUS);
+    const playerLocal = view.localPower('player', ratioPos.x, ratioPos.y, IMMEDIATE_RADIUS);
     const localRatio = enemyLocal / Math.max(1, playerLocal);
 
-    if (task.phase !== 'consolidate' && (localRatio < ABORT_RATIO || strengthRatio < 1 - CASUALTY_ABORT)) {
+    const hasForce = task.initialStrength > 0;
+    if (
+      task.phase !== 'consolidate' &&
+      hasForce &&
+      (localRatio < ABORT_RATIO || strengthRatio < 1 - CASUALTY_ABORT)
+    ) {
       task.phase = 'abort';
       task.phaseTimer = 0;
       view.log(`Counterattack aborted — Strongpoint ${sp?.label ?? task.strongpointId}`);
@@ -356,6 +435,7 @@ export class CounterattackManager {
       if (task.phaseTimer >= SUPPORT_SEC) {
         task.phase = 'assault';
         task.phaseTimer = 0;
+        task.reassertTimer = 0;
       }
       return;
     }
@@ -381,6 +461,20 @@ export class CounterattackManager {
     }
   }
 
+  private taskCentroid(view: CounterattackView, task: CounterattackTask, fallback: Vec2): Vec2 {
+    let sx = 0;
+    let sy = 0;
+    let n = 0;
+    for (const id of task.unitIds) {
+      const u = view.units.find((x) => x.id === id);
+      if (!u || u.posture === 'dead' || u.posture === 'downed') continue;
+      sx += u.x;
+      sy += u.y;
+      n++;
+    }
+    return n > 0 ? { x: sx / n, y: sy / n } : fallback;
+  }
+
   private issueOrders(view: CounterattackView, task: CounterattackTask, toStage: boolean): void {
     if (task.reassertTimer > 0) return;
     task.reassertTimer = REASSERT_SEC;
@@ -391,11 +485,29 @@ export class CounterattackManager {
       if (toStage) {
         u.moveTarget = { x: dest.x, y: dest.y };
         u.attackMoveTarget = null;
-      } else {
-        u.attackMoveTarget = { x: dest.x, y: dest.y };
+        u.holdPosition = false;
+      } else if (task.option === 'shell') {
+        u.attackMoveTarget = null;
         u.moveTarget = null;
-        if (task.option === 'shell') u.holdPosition = true;
+        u.holdPosition = true;
+      } else {
+        // Bounding assault: half the task force moves while the other half holds and fires,
+        // swapping roles on every reassert.
+        const unitIndex = task.unitIds.indexOf(id);
+        const bounds = unitIndex % 2 === task.boundGroup;
+        if (bounds) {
+          u.holdPosition = false;
+          u.attackMoveTarget = { x: dest.x, y: dest.y };
+          u.moveTarget = null;
+        } else {
+          u.holdPosition = true;
+          u.attackMoveTarget = null;
+          u.moveTarget = null;
+        }
       }
+    }
+    if (!toStage && task.option !== 'shell') {
+      task.boundGroup = task.boundGroup === 0 ? 1 : 0;
     }
   }
 }
