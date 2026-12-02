@@ -31,6 +31,12 @@ const DIAGONAL_STEPS: Array<[number, number, number]> = [
   [-1, -1, SQRT2],
 ];
 
+export function navCellIndex(x: number, y: number): number {
+  const cx = Math.max(0, Math.min(NAV_COLS - 1, Math.floor(x / NAV_CELL)));
+  const cy = Math.max(0, Math.min(NAV_ROWS - 1, Math.floor(y / NAV_CELL)));
+  return cy * NAV_COLS + cx;
+}
+
 export class FlowField {
   public readonly integration: Float64Array;
 
@@ -38,6 +44,8 @@ export class FlowField {
     this.integration = new Float64Array(size).fill(Infinity);
   }
 }
+
+const EMPTY_FIELD = new FlowField(NAV_COLS * NAV_ROWS);
 
 function markCellsOverlappingRect(
   blocked: Uint8Array,
@@ -124,6 +132,12 @@ export class Navigation {
   public readonly cols = NAV_COLS;
   public readonly rows = NAV_ROWS;
   public readonly cell = NAV_CELL;
+  /**
+   * When true (compute worker active), cache misses do NOT run the Dijkstra flood on
+   * the calling thread; the field arrives asynchronously via adoptExternalField and
+   * flowDirection returns null (direct-steering fallback) until then.
+   */
+  public deferMisses = false;
   private readonly blocked: Record<Chassis, Uint8Array>;
   private readonly cost: Record<Chassis, Float32Array>;
   private readonly flowCache = new Map<string, FlowField>();
@@ -231,9 +245,7 @@ export class Navigation {
   }
 
   public cellIndexAt(x: number, y: number): number {
-    const cx = Math.max(0, Math.min(NAV_COLS - 1, Math.floor(x / NAV_CELL)));
-    const cy = Math.max(0, Math.min(NAV_ROWS - 1, Math.floor(y / NAV_CELL)));
-    return cy * NAV_COLS + cx;
+    return navCellIndex(x, y);
   }
 
   public isBlocked(chassis: Chassis, x: number, y: number): boolean {
@@ -260,6 +272,7 @@ export class Navigation {
       this.flowCache.set(key, cached);
       return cached;
     }
+    if (this.deferMisses) return EMPTY_FIELD;
 
     const field = new FlowField(NAV_COLS * NAV_ROWS);
     const blockedArr = this.blocked[chassis];
@@ -345,12 +358,27 @@ export class Navigation {
       }
     }
 
+    this.cacheField(key, field);
+    return field;
+  }
+
+  private cacheField(key: string, field: FlowField): void {
     this.flowCache.set(key, field);
     if (this.flowCache.size > MAX_CACHED_FIELDS) {
       const oldest = this.flowCache.keys().next().value;
       if (oldest !== undefined) this.flowCache.delete(oldest);
     }
-    return field;
+  }
+
+  /**
+   * Installs a Dijkstra-integrated field computed off-thread (compute worker) into the
+   * local LRU cache so subsequent flowDirection calls answer synchronously.
+   */
+  public adoptExternalField(chassis: Chassis, targetIdx: number, integration: Float64Array): void {
+    if (integration.length !== NAV_COLS * NAV_ROWS) return;
+    const field = new FlowField(NAV_COLS * NAV_ROWS);
+    field.integration.set(integration);
+    this.cacheField(`${chassis}:${targetIdx}`, field);
   }
 
   /**

@@ -27,6 +27,7 @@ import { FogOfWar, getWeatherVisionMult, isUnitSpottedByFog } from './fog';
 import { angleLerp, clamp, dist, lerp, worldToIso } from './iso';
 import { hasLineOfSight } from './los';
 import { Navigation } from './navigation';
+import { computeBridge } from './computeBridge';
 import {
   DEPLOY_DIAG_THRESHOLD,
   generateMap,
@@ -278,6 +279,7 @@ export class DefiladeSim {
 
   public fog = new FogOfWar();
   private fogUpdateTimer = 0;
+  private sceneSyncTimer = 0;
 
   /** Spatial index over this.covers for LoS, cover evaluation, movement and render culling */
   public coverHash = new CoverSpatialHash();
@@ -395,6 +397,9 @@ export class DefiladeSim {
       alpha: 1,
     }));
     this.map = generateMap(this.mapId);
+    computeBridge.setNavFieldHandler((chassis, targetIdx, integration) => {
+      if (this.nav) this.nav.adoptExternalField(chassis, targetIdx, integration);
+    });
     this.initBattle('west', 'eastern_trenches', 'title');
   }
 
@@ -464,6 +469,10 @@ export class DefiladeSim {
     }));
     this.coverHashRebuildNeeded = true;
     this.nav = new Navigation(this.map, this.weather, this.covers);
+    this.nav.deferMisses = computeBridge.supported;
+    if (computeBridge.supported) {
+      computeBridge.buildNavigation(this.map, this.weather, this.covers, this.smokes);
+    }
     const sourceMarshes =
       setup.customMarshes && setup.customMarshes.length > 0 ? setup.customMarshes : this.map.marshes;
     this.marshes = sourceMarshes.map((m) => ({ ...m }));
@@ -1722,6 +1731,10 @@ export class DefiladeSim {
     }));
     this.coverHashRebuildNeeded = true;
     this.nav = new Navigation(this.map, this.weather, this.covers);
+    this.nav.deferMisses = computeBridge.supported;
+    if (computeBridge.supported) {
+      computeBridge.buildNavigation(this.map, this.weather, this.covers, this.smokes);
+    }
     this.marshes = this.map.marshes.map((m) => ({ ...m }));
     this.mines = this.map.initialMines.map((seed) => ({
       id: `mine_${this.nextId++}`,
@@ -3438,6 +3451,15 @@ export class DefiladeSim {
       if (this.fogUpdateTimer <= 0) {
         this.fogUpdateTimer = 0.1;
         this.fog.update('player', this.units, this.drones, this.flares, this.lighting, false, this.weather);
+      }
+    }
+
+    // Keep the compute worker's cover/smoke snapshot fresh for LoS fan rendering (0.5 Hz)
+    if (computeBridge.supported) {
+      this.sceneSyncTimer -= simDt;
+      if (this.sceneSyncTimer <= 0) {
+        this.sceneSyncTimer = 2;
+        computeBridge.syncScene(this.covers, this.smokes);
       }
     }
 
@@ -5385,8 +5407,12 @@ export class DefiladeSim {
     // Flow-field navigation: follow the terrain-weighted grid path toward the destination
     // beyond close range, so units route around buildings and along roads automatically.
     if (this.nav && d > 140) {
+      const navChassis = this.nav.chassisOf(u.isVehicle, isWheeledVehicleKind(u.kind));
+      if (computeBridge.supported && !this.nav.hasFlow(navChassis, dest.x, dest.y)) {
+        computeBridge.requestNavField(navChassis, dest.x, dest.y);
+      }
       const flowDir = this.nav.flowDirection(
-        this.nav.chassisOf(u.isVehicle, isWheeledVehicleKind(u.kind)),
+        navChassis,
         u.x,
         u.y,
         dest.x,
