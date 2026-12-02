@@ -1,4 +1,55 @@
 import type { CoverObject, SmokeCloud, Vec2 } from './types';
+import { resolveCoverCandidates, type CoverSource } from './spatialHash';
+
+const rayScratch: CoverObject[] = [];
+
+/**
+ * Slab-method entry t for a segment crossing an axis-aligned rectangle, or null if no hit.
+ */
+function segmentRectEntryT(
+  x0: number,
+  y0: number,
+  x1: number,
+  y1: number,
+  minX: number,
+  minY: number,
+  maxX: number,
+  maxY: number
+): number | null {
+  const dx = x1 - x0;
+  const dy = y1 - y0;
+  let t0 = 0;
+  let t1 = 1;
+  if (Math.abs(dx) < 1e-6) {
+    if (x0 < minX || x0 > maxX) return null;
+  } else {
+    let ta = (minX - x0) / dx;
+    let tb = (maxX - x0) / dx;
+    if (ta > tb) {
+      const tmp = ta;
+      ta = tb;
+      tb = tmp;
+    }
+    t0 = Math.max(t0, ta);
+    t1 = Math.min(t1, tb);
+    if (t0 > t1) return null;
+  }
+  if (Math.abs(dy) < 1e-6) {
+    if (y0 < minY || y0 > maxY) return null;
+  } else {
+    let ta = (minY - y0) / dy;
+    let tb = (maxY - y0) / dy;
+    if (ta > tb) {
+      const tmp = ta;
+      ta = tb;
+      tb = tmp;
+    }
+    t0 = Math.max(t0, ta);
+    t1 = Math.min(t1, tb);
+    if (t0 > t1) return null;
+  }
+  return t0;
+}
 
 export interface LosRayResult {
   endX: number;
@@ -46,7 +97,7 @@ export function raycastLineOfSight(
   y0: number,
   x1: number,
   y1: number,
-  covers: CoverObject[],
+  covers: CoverSource,
   smokes: SmokeCloud[],
   ignoreCoverId?: string | null
 ): LosRayResult {
@@ -57,6 +108,8 @@ export function raycastLineOfSight(
 
   let bestT = 1;
   let blocked = false;
+
+  const candidates = resolveCoverCandidates(covers, x0, y0, x1, y1, rayScratch);
 
   const segIntersectT = (
     ax: number,
@@ -82,14 +135,25 @@ export function raycastLineOfSight(
     return null;
   };
 
-  for (let i = 0; i < covers.length; i++) {
-    const c = covers[i];
+  for (let i = 0; i < candidates.length; i++) {
+    const c = candidates[i];
     if (!c.blocksSight || c.destroyed || c.hp <= 0) continue;
     if (ignoreCoverId && c.id === ignoreCoverId) continue;
 
     if (c.x2 !== undefined && c.y2 !== undefined) {
       const hitT = segIntersectT(x0, y0, x1, y1, c.x, c.y, c.x2, c.y2);
       if (hitT !== null && hitT < bestT) {
+        bestT = hitT;
+        blocked = true;
+      }
+      continue;
+    }
+
+    if (c.width !== undefined && c.height !== undefined) {
+      const hw = c.width * 0.5;
+      const hh = c.height * 0.5;
+      const hitT = segmentRectEntryT(x0, y0, x1, y1, c.x - hw, c.y - hh, c.x + hw, c.y + hh);
+      if (hitT !== null && hitT > 0.03 && hitT < 0.97 && hitT < bestT) {
         bestT = hitT;
         blocked = true;
       }
@@ -136,7 +200,7 @@ export function raycastLineOfSight(
 export function hasLineOfSight(
   a: Vec2,
   b: Vec2,
-  covers: CoverObject[],
+  covers: CoverSource,
   smokes: SmokeCloud[],
   ignoreCoverId?: string | null
 ): boolean {
@@ -153,7 +217,7 @@ export function computeLosFan(
   facing: number,
   halfAngle: number,
   rayCount: number,
-  covers: CoverObject[],
+  covers: CoverSource,
   smokes: SmokeCloud[],
   ignoreCoverId?: string | null
 ): Array<{

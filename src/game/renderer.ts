@@ -1,7 +1,7 @@
 import { drawArchitecturalBuilding } from './buildingRenderer';
 import { FACTIONS } from './factions';
 import { FOG_CELL_H, FOG_CELL_W, FOG_GRID_H, FOG_GRID_W, isUnitSpottedByFog } from './fog';
-import { type CameraState, clamp, isoToWorld, worldToIso, worldToScreen } from './iso';
+import { type CameraState, clamp, isoToWorld, screenToWorld, worldToIso, worldToScreen } from './iso';
 import { computeLosFan } from './los';
 import { DEPLOY_DIAG_THRESHOLD, WORLD_H, WORLD_W } from './maps';
 import type { DefiladeSim } from './simulation';
@@ -604,7 +604,19 @@ export class IsometricRenderer {
       return sp.x >= -cullPad && sp.x <= viewportW + cullPad && sp.y >= -cullPad && sp.y <= viewportH + cullPad;
     };
 
-    for (const c of sim.covers) {
+    // Viewport world-AABB cover culling through the simulation's spatial hash
+    const vc0 = screenToWorld(0, 0, camera, viewportW, viewportH);
+    const vc1 = screenToWorld(viewportW, 0, camera, viewportW, viewportH);
+    const vc2 = screenToWorld(0, viewportH, camera, viewportW, viewportH);
+    const vc3 = screenToWorld(viewportW, viewportH, camera, viewportW, viewportH);
+    const visibleCovers = sim.queryCoversRect(
+      Math.min(vc0.x, vc1.x, vc2.x, vc3.x) - cullPad,
+      Math.min(vc0.y, vc1.y, vc2.y, vc3.y) - cullPad,
+      Math.max(vc0.x, vc1.x, vc2.x, vc3.x) + cullPad,
+      Math.max(vc0.y, vc1.y, vc2.y, vc3.y) + cullPad
+    );
+
+    for (const c of visibleCovers) {
       if (c.hp <= 0) continue;
       if (
         c.kind === 'trench' ||
@@ -667,7 +679,7 @@ export class IsometricRenderer {
     type DrawItem = { depth: number; draw: () => void };
     const queue: DrawItem[] = [];
 
-    for (const c of sim.covers) {
+    for (const c of visibleCovers) {
       if (
         (c.hp <= 0 && !c.destroyed) ||
         c.kind === 'trench' ||
@@ -737,7 +749,7 @@ export class IsometricRenderer {
       this.drawForestCanopies(ctx, sim, camera, viewportW, viewportH);
     }
 
-    for (const c of sim.covers) {
+    for (const c of visibleCovers) {
       if (c.kind === 'drone_net' && c.hp > 0) {
         const mx = c.x2 !== undefined ? (c.x + c.x2) * 0.5 : c.x;
         const my = c.y2 !== undefined ? (c.y + c.y2) * 0.5 : c.y;

@@ -9,7 +9,11 @@ import {
   getBuildingDamageStage,
   getEffectiveBuildingCover,
 } from './buildings';
-import { isPointBlockedByDragonsTeeth, isPointBlockedByRockRidge } from './cover';
+import {
+  distanceToCover,
+  isPointBlockedByDragonsTeeth,
+  isPointBlockedByRockRidge,
+} from './cover';
 import {
   buildSandboxSetupFromPreset,
   createDefaultCharges,
@@ -17,6 +21,7 @@ import {
 } from './factions';
 import { FOG_GRID_H, FOG_GRID_W, isUnitSpottedByFog } from './fog';
 import { hasLineOfSight } from './los';
+import { Navigation } from './navigation';
 import {
   DEPLOY_DIAG_THRESHOLD,
   generateMap,
@@ -34,7 +39,7 @@ import {
   DefiladeSim,
   findPolylineSnapPoint,
 } from './simulation';
-import type { MapId, SandboxSetup } from './types';
+import type { CoverObject, MapId, SandboxSetup } from './types';
 
 function makeMinimalSetup(overrides?: Partial<SandboxSetup>): SandboxSetup {
   const charges = createDefaultCharges();
@@ -1767,3 +1772,197 @@ test('Map Editor stamps specific 18-style buildings, rock ridges, and marshes, a
 
 
 
+
+test('Cover spatial hash queries match a naive region scan and cull far covers', () => {
+  const sim = new DefiladeSim({ silent: true });
+  sim.initSandboxBattle(makeMinimalSetup(), 'playing');
+
+  const x = 2400;
+  const y = 2600;
+  const r = 420;
+  const queried = sim.queryCoversNear(x, y, r);
+  const naive = sim.covers.filter((c) => {
+    const halfW = (c.width ?? c.radius * 2) / 2;
+    const halfH = (c.height ?? c.radius * 2) / 2;
+    const bMinX = c.x2 !== undefined ? Math.min(c.x, c.x2) - c.radius : c.x - halfW;
+    const bMaxX = c.x2 !== undefined ? Math.max(c.x, c.x2) + c.radius : c.x + halfW;
+    const bMinY = c.y2 !== undefined ? Math.min(c.y, c.y2) - c.radius : c.y - halfH;
+    const bMaxY = c.y2 !== undefined ? Math.max(c.y, c.y2) + c.radius : c.y + halfH;
+    return bMaxX >= x - r && bMinX <= x + r && bMaxY >= y - r && bMinY <= y + r;
+  });
+  assert.ok(queried.length > 0, 'Expected covers near the map center');
+  for (const c of naive) {
+    assert.ok(queried.includes(c), `Hash query must include cover ${c.id}`);
+  }
+  const farQueried = sim.queryCoversNear(300, 300, 60).filter((c) => Math.hypot(c.x - 300, c.y - 300) > 3000);
+  assert.equal(farQueried.length, 0, 'Hash query must not return covers 3km away');
+});
+
+test('Buildings use rectangular footprints for distance, LoS and collision', () => {
+  const house = createBuildingCoverSpec('village_house', 1000, 1000);
+  const covers: CoverObject[] = [{ ...house, id: 'test-house' }];
+
+  const edgeDist = distanceToCover(1030, 1000, covers[0]);
+  assert.ok(Math.abs(edgeDist.dist - 4) < 0.6, `Expected rect edge distance ~4, got ${edgeDist.dist}`);
+
+  // Vertical ray passing 23u off-axis: outside the legacy inscribed circle (r~19.2),
+  // inside the true 52-wide footprint
+  assert.equal(hasLineOfSight({ x: 1023, y: 900 }, { x: 1023, y: 1100 }, covers, []), false, 'LoS must be blocked by the rectangular footprint');
+  assert.equal(hasLineOfSight({ x: 1030, y: 900 }, { x: 1030, y: 1100 }, covers, []), true, 'LoS past the footprint edge (26u) must stay clear');
+
+  // Live sim: infantry is pushed out of the true footprint corners, not a fake circle
+  const sim = new DefiladeSim({ silent: true });
+  sim.initSandboxBattle(
+    makeMinimalSetup({
+      playerArmy: { ...createEmptyArmy(), rifle_squad: 1 },
+      enemyArmy: { ...createEmptyArmy() },
+    }),
+    'playing'
+  );
+  sim.covers.push({ ...house, id: 'sim-house' });
+  const rifle = sim.units.find((u) => u.team === 'player' && u.kind === 'rifleman')!;
+  assert.ok(rifle);
+  rifle.x = 1000;
+  rifle.y = 1000 + (house.height ?? 42) / 2 + 6;
+  rifle.moveTarget = { x: 1000, y: 1000 };
+  for (let i = 0; i < 90; i++) sim.step(0.05);
+  assert.ok(
+    Math.abs(rifle.y - 1000) >= (house.height ?? 42) / 2 + 3,
+    `Unit must not end inside the building footprint (y=${rifle.y})`
+  );
+});
+
+test('Per-map OPFOR lanes and reserve hubs replace the global NE-diagonal constants', () => {
+  const mapIds: MapId[] = ['eastern_trenches', 'urban_crossroads', 'desert_ridge', 'river_crossing', 'rail_yard'];
+  for (const id of mapIds) {
+    const map = generateMap(id);
+    assert.equal(map.opforFrontlineLanes.length, 5, `${id} must define 5 frontline lanes`);
+    assert.equal(map.opforReserveHubs.length, 3, `${id} must define 3 reserve hubs`);
+  }
+  const river = generateMap('river_crossing');
+  assert.ok(
+    river.opforFrontlineLanes.some((l) => Math.hypot(l.x - 3200, l.y - 3200) < 40),
+    'River Crossing lanes must anchor on the Central Island bridge'
+  );
+  const sim = new DefiladeSim({ silent: true });
+  sim.initSandboxBattle(makeMinimalSetup({ mapId: 'river_crossing' }), 'playing');
+  assert.equal(sim.opforFrontlineLanes, river.opforFrontlineLanes, 'Sim must read lanes from map data');
+});
+
+test('Editor wire is player-owned and tracked vehicles crush enemy wire', () => {
+  const editor = new DefiladeSim({ silent: true });
+  editor.initSandboxBattle(makeMinimalSetup(), 'map_editor');
+  editor.applyEditorBrush('barbed_wire', 1000, 2200);
+  const editorWire = editor.covers.find((c) => c.kind === 'barbed_wire');
+  assert.ok(editorWire, 'Editor must place wire');
+  assert.equal(editorWire.ownerTeam, 'player', 'Editor wire must be player-owned so it only hurts OPFOR');
+
+  const sim = new DefiladeSim({ silent: true });
+  sim.initSandboxBattle(
+    makeMinimalSetup({
+      playerArmy: { ...createEmptyArmy(), tank: 1 },
+      enemyArmy: { ...createEmptyArmy() },
+    }),
+    'playing'
+  );
+  sim.covers.push({
+    id: 'test-wire',
+    kind: 'barbed_wire',
+    x: 900,
+    y: 1100,
+    x2: 1100,
+    y2: 1100,
+    radius: 15,
+    hp: 260,
+    maxHp: 260,
+    protection: 0,
+    directional: false,
+    blocksSight: false,
+    ownerTeam: 'enemy',
+  });
+  const tank = sim.units.find((u) => u.team === 'player' && u.kind === 'tank')!;
+  assert.ok(tank);
+  tank.x = 1000;
+  tank.y = 1200;
+  tank.moveTarget = { x: 1000, y: 900 };
+  const wire = sim.covers.find((c) => c.id === 'test-wire')!;
+  for (let i = 0; i < 240 && wire.hp > 0; i++) sim.step(0.05);
+  assert.ok(wire.hp <= 0, `Tracked vehicle must crush enemy wire (hp=${wire.hp})`);
+
+  const sim2 = new DefiladeSim({ silent: true });
+  sim2.initSandboxBattle(
+    makeMinimalSetup({
+      playerArmy: { ...createEmptyArmy(), rifle_squad: 1 },
+      enemyArmy: { ...createEmptyArmy() },
+    }),
+    'playing'
+  );
+  sim2.covers.push({
+    id: 'friendly-wire',
+    kind: 'barbed_wire',
+    x: 900,
+    y: 1100,
+    x2: 1100,
+    y2: 1100,
+    radius: 15,
+    hp: 260,
+    maxHp: 260,
+    protection: 0,
+    directional: false,
+    blocksSight: false,
+    ownerTeam: 'player',
+  });
+  const rifle = sim2.units.find((u) => u.team === 'player' && u.kind === 'rifleman')!;
+  rifle.x = 1000;
+  rifle.y = 1100;
+  rifle.moveTarget = { x: 1400, y: 1100 };
+  const friendlyWire = sim2.covers.find((c) => c.id === 'friendly-wire')!;
+  const hpBefore = rifle.hp;
+  for (let i = 0; i < 60; i++) sim2.step(0.05);
+  assert.ok(rifle.hp >= hpBefore - 0.5, 'Player infantry must not be hurt by player-owned wire');
+  assert.equal(friendlyWire.hp, 260, 'Wire must not self-destruct from friendly contact');
+});
+
+test('Navigation builds chassis-weighted flow fields that route around buildings', () => {
+  const map = generateMap('urban_crossroads');
+  const nav = new Navigation(map, 'clear');
+
+  const building = map.covers.find((c) => c.kind === 'building' && c.width && c.height)!;
+  assert.ok(building, 'Urban map must have buildings');
+
+  for (const chassis of ['infantry', 'wheeled', 'tracked'] as const) {
+    assert.equal(
+      nav.isBlocked(chassis, building.x, building.y),
+      true,
+      `${chassis} must find building interiors blocked`
+    );
+  }
+
+  // Flow field walk across the map: every step must stay on navigable ground
+  const target = { x: map.enemyHq.x, y: map.enemyHq.y };
+  let cur = { x: map.playerHq.x, y: map.playerHq.y - 200 };
+  let steps = 0;
+  const rotate = (v: { x: number; y: number }, a: number) => ({
+    x: v.x * Math.cos(a) - v.y * Math.sin(a),
+    y: v.x * Math.sin(a) + v.y * Math.cos(a),
+  });
+  while (Math.hypot(cur.x - target.x, cur.y - target.y) > 220 && steps < 600) {
+    const dir = nav.flowDirection('tracked', cur.x, cur.y, target.x, target.y);
+    assert.ok(dir, `Flow field must find a navigable path at step ${steps} (${cur.x.toFixed(0)}, ${cur.y.toFixed(0)})`);
+    const angles = [0, Math.PI / 4, -Math.PI / 4, Math.PI / 2, -Math.PI / 2];
+    let moved = false;
+    for (const a of angles) {
+      const d = rotate(dir!, a);
+      const nx = cur.x + d.x * 28;
+      const ny = cur.y + d.y * 28;
+      if (!nav.isBlocked('tracked', nx, ny)) {
+        cur = { x: nx, y: ny };
+        moved = true;
+        break;
+      }
+    }
+    assert.ok(moved, `Walker must always find an open neighbor cell at step ${steps}`);
+    steps++;
+  }
+  assert.ok(steps < 600, 'Tracked flow field must reach the enemy HQ region');
+});

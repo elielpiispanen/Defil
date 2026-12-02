@@ -56,6 +56,45 @@ export interface MapData {
   hills: ElevationHill[];
   marshes: MarshZone[];
   riverIslands: RiverIsland[];
+  /** Per-map OPFOR operational frontline lane anchors (North -> South), 5 lanes */
+  opforFrontlineLanes: Vec2[];
+  /** Per-map rear staging hubs for OPFOR's uncommitted mobile reserve */
+  opforReserveHubs: Vec2[];
+}
+
+/** Default 5 operational frontline lane anchors spanning OPFOR's NE front belt (North -> South) */
+export const DEFAULT_OPFOR_FRONTLINE_LANES: Vec2[] = [
+  { x: 2760, y: 1260 }, // Far North Wing
+  { x: 3420, y: 1860 }, // North-Center Sector
+  { x: 4160, y: 2240 }, // Center Highway Redoubt
+  { x: 4480, y: 2940 }, // South-Center Sector
+  { x: 5120, y: 3620 }, // Far South Wing
+];
+
+/** Default rear staging hubs behind OPFOR's frontline for uncommitted Mobile Reserve units */
+export const DEFAULT_OPFOR_RESERVE_HUBS: Vec2[] = [
+  { x: 5220, y: 1180 }, // Central Highway Reserve Staging
+  { x: 4720, y: 820 }, // Northern Feeder Road Reserve
+  { x: 5560, y: 1680 }, // Southern Feeder Road Reserve
+];
+
+/** River Crossing lanes anchor on the twin stone bridges — the only armor crossings */
+export const RIVER_CROSSING_OPFOR_FRONTLINE_LANES: Vec2[] = [
+  { x: 2760, y: 1260 }, // Far North Wing, north of North Bridge
+  { x: 2160, y: 2160 }, // North Arched Stone Bridge bridgehead
+  { x: 3200, y: 3200 }, // Central Island Stone Bridge bridgehead
+  { x: 4480, y: 2940 }, // South-Center Sector
+  { x: 5120, y: 3620 }, // Far South Wing, overlooking the ford
+];
+
+export function getOpforFrontlineLanes(mapId: MapId): Vec2[] {
+  return mapId === 'river_crossing'
+    ? RIVER_CROSSING_OPFOR_FRONTLINE_LANES
+    : DEFAULT_OPFOR_FRONTLINE_LANES;
+}
+
+export function getOpforReserveHubs(mapId: MapId): Vec2[] {
+  return DEFAULT_OPFOR_RESERVE_HUBS;
 }
 
 export const WORLD_W = 6400;
@@ -1406,5 +1445,7 @@ export function generateMap(mapId: MapId): MapData {
     hills,
     marshes,
     riverIslands,
+    opforFrontlineLanes: getOpforFrontlineLanes(mapId),
+    opforReserveHubs: getOpforReserveHubs(mapId),
   };
 }
