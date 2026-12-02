@@ -1,4 +1,4 @@
-import type { CoverObject } from './types';
+import type { CoverObject, Unit } from './types';
 
 const CELL_SIZE = 256;
 const CELL_OFFSET = 512;
@@ -112,6 +112,90 @@ export class CoverSpatialHash {
           out.push(c);
         }
       }
+    }
+    return out;
+  }
+}
+
+/**
+ * Uniform-grid spatial index over units, rebuilt every simulation tick since units
+ * move. Queries return candidates ordered by their original array index so iteration
+ * order (and therefore score tie-breaks) matches a full array scan.
+ */
+export class UnitSpatialHash {
+  private cells = new Map<number, Unit[]>();
+  private cellIdx = new Map<number, number[]>();
+  private inserted = 0;
+  private stamp = 0;
+  private seen = new Map<Unit, number>();
+  private idxScratch: number[] = [];
+  private ordScratch: number[] = [];
+  private outScratch: Unit[] = [];
+
+  public clear(): void {
+    this.cells.clear();
+    this.cellIdx.clear();
+    this.inserted = 0;
+  }
+
+  public rebuild(units: Unit[]): void {
+    this.clear();
+    for (let i = 0; i < units.length; i++) {
+      const u = units[i];
+      const key = cellKey(cellCoord(u.x), cellCoord(u.y));
+      let bucket = this.cells.get(key);
+      let idxs = this.cellIdx.get(key);
+      if (!bucket || !idxs) {
+        bucket = [];
+        idxs = [];
+        this.cells.set(key, bucket);
+        this.cellIdx.set(key, idxs);
+      }
+      bucket.push(u);
+      idxs.push(i);
+      this.inserted += 1;
+    }
+  }
+
+  public get size(): number {
+    return this.inserted;
+  }
+
+  /**
+   * Collect units whose position cell intersects the world-space rect into `out`
+   * (cleared first, deduplicated), sorted back into original array order.
+   */
+  public queryRect(x0: number, y0: number, x1: number, y1: number, out: Unit[]): Unit[] {
+    out.length = 0;
+    this.idxScratch.length = 0;
+    if (this.inserted === 0) return out;
+    const cx0 = cellCoord(Math.min(x0, x1));
+    const cx1 = cellCoord(Math.max(x0, x1));
+    const cy0 = cellCoord(Math.min(y0, y1));
+    const cy1 = cellCoord(Math.max(y0, y1));
+    const s = ++this.stamp;
+    for (let cx = cx0; cx <= cx1; cx++) {
+      for (let cy = cy0; cy <= cy1; cy++) {
+        const key = cellKey(cx, cy);
+        const bucket = this.cells.get(key);
+        if (!bucket) continue;
+        const idxs = this.cellIdx.get(key)!;
+        for (let i = 0; i < bucket.length; i++) {
+          const u = bucket[i];
+          if (this.seen.get(u) === s) continue;
+          this.seen.set(u, s);
+          out.push(u);
+          this.idxScratch.push(idxs[i]);
+        }
+      }
+    }
+    const n = out.length;
+    if (n > 1) {
+      this.ordScratch.length = 0;
+      for (let i = 0; i < n; i++) this.ordScratch.push(i);
+      this.ordScratch.sort((a, b) => this.idxScratch[a] - this.idxScratch[b]);
+      for (let i = 0; i < n; i++) this.outScratch[i] = out[this.ordScratch[i]];
+      for (let i = 0; i < n; i++) out[i] = this.outScratch[i];
     }
     return out;
   }

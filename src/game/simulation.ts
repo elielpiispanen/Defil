@@ -42,7 +42,7 @@ import {
   WORLD_H,
   WORLD_W,
 } from './maps';
-import { CoverSpatialHash } from './spatialHash';
+import { CoverSpatialHash, UnitSpatialHash } from './spatialHash';
 import { buildDefensePlan, roleOfKind, type DefensePlan, type Strongpoint } from './ai/defensePlan';
 import {
   StrongpointMonitor,
@@ -300,6 +300,14 @@ export class DefiladeSim {
   private coverQueryRing: CoverObject[][] = Array.from({ length: 8 }, () => [] as CoverObject[]);
   private coverQueryCursor = 0;
   private coverHashRebuildNeeded = true;
+
+  /** Spatial index over this.units for target acquisition, rebuilt every tick */
+  public unitHash = new UnitSpatialHash();
+  private targetScanScratch: Unit[] = [];
+  private allyScanScratch: Unit[] = [];
+  private vehiclesScratch: Unit[] = [];
+  private unitByIdCache: Map<string, Unit> | null = null;
+  private unitByIdSource: Unit[] | null = null;
 
   /** Chassis-weighted flow-field navigation over the 32-unit grid (built per battle) */
   public nav: Navigation | null = null;
@@ -4039,10 +4047,8 @@ export class DefiladeSim {
       // Standard FPV & Fiber-Optic FPV kamikaze dive
       let target: Unit | null = null;
       if (d.targetUnitId) {
-        target =
-          this.units.find(
-            (u) => u.id === d.targetUnitId && u.posture !== 'dead' && u.posture !== 'downed' && !u.mountedInId
-          ) || null;
+        const dTarget = this.getUnitById().get(d.targetUnitId);
+        target = dTarget && dTarget.posture !== 'dead' && dTarget.posture !== 'downed' && !dTarget.mountedInId ? dTarget : null;
       }
       if (!target) {
         let bestScore = -Infinity;
@@ -4124,10 +4130,8 @@ export class DefiladeSim {
       // Ground UGV ignores EW jammers AND rolls right underneath Anti-Drone Nets!
       let target: Unit | null = null;
       if (g.targetUnitId) {
-        target =
-          this.units.find(
-            (u) => u.id === g.targetUnitId && u.posture !== 'dead' && u.posture !== 'downed' && !u.mountedInId
-          ) || null;
+        const gTarget = this.getUnitById().get(g.targetUnitId);
+        target = gTarget && gTarget.posture !== 'dead' && gTarget.posture !== 'downed' && !gTarget.mountedInId ? gTarget : null;
       }
       if (!target) {
         let bestScore = -Infinity;
@@ -4225,7 +4229,12 @@ export class DefiladeSim {
   }
 
   private updateUnits(dt: number) {
-    const vehicles = this.units.filter((u) => u.isVehicle && u.posture !== 'dead' && u.hp > 0);
+    this.unitHash.rebuild(this.units);
+    const vehicles = this.vehiclesScratch;
+    vehicles.length = 0;
+    for (const u of this.units) {
+      if (u.isVehicle && u.posture !== 'dead' && u.hp > 0) vehicles.push(u);
+    }
 
     for (let i = this.units.length - 1; i >= 0; i--) {
       const u = this.units[i];
@@ -4261,7 +4270,7 @@ export class DefiladeSim {
         u.vy = 0;
         u.bleedoutTimer -= dt;
         if (u.rescuerId) {
-          const r = this.units.find((x) => x.id === u.rescuerId);
+          const r = this.getUnitById().get(u.rescuerId);
           if (!r || r.posture === 'dead' || r.posture === 'downed') {
             u.rescuerId = null;
           }
@@ -4274,7 +4283,8 @@ export class DefiladeSim {
 
       // Mounted passengers stay synced to their vehicle and fire through firing ports!
       if (u.mountedInId) {
-        const host = this.units.find((v) => v.id === u.mountedInId && v.posture !== 'dead');
+        const hostFound = this.getUnitById().get(u.mountedInId);
+        const host = hostFound && hostFound.posture !== 'dead' ? hostFound : undefined;
         if (!host) {
           u.mountedInId = null;
           u.posture = 'crouching';
@@ -4309,7 +4319,8 @@ export class DefiladeSim {
 
       // Garrisoned infantry stay protected inside intact building and fire from windows!
       if (u.garrisonedInId) {
-        const b = this.covers.find((c) => c.id === u.garrisonedInId && !c.destroyed && c.hp > 0);
+        const bFound = this.getCoverById().get(u.garrisonedInId);
+        const b = bFound && !bFound.destroyed && bFound.hp > 0 ? bFound : undefined;
         if (!b) {
           u.garrisonedInId = null;
           u.garrisonVisionBonus = 0;
@@ -4585,7 +4596,8 @@ export class DefiladeSim {
 
       // Check pending board / garrison arrival
       if (u.pendingBoardVehicleId) {
-        const veh = this.units.find((v) => v.id === u.pendingBoardVehicleId && v.posture !== 'dead');
+        const vehFound = this.getUnitById().get(u.pendingBoardVehicleId);
+        const veh = vehFound && vehFound.posture !== 'dead' ? vehFound : undefined;
         if (!veh || !this.canUnitMountVehicle(u, veh)) {
           u.pendingBoardVehicleId = null;
         } else {
@@ -4597,7 +4609,8 @@ export class DefiladeSim {
         }
       }
       if (u.pendingGarrisonBuildingId) {
-        const b = this.covers.find((c) => c.id === u.pendingGarrisonBuildingId && !c.destroyed && c.hp > 0);
+        const bPending = this.getCoverById().get(u.pendingGarrisonBuildingId);
+        const b = bPending && !bPending.destroyed && bPending.hp > 0 ? bPending : undefined;
         if (!b || !this.canUnitGarrisonBuilding(u, b)) {
           u.pendingGarrisonBuildingId = null;
         } else {
@@ -4784,15 +4797,15 @@ export class DefiladeSim {
   private updateSapperRepair(sapper: Unit, dt: number): boolean {
     let targetVeh: Unit | null = null;
     if (sapper.repairTargetId) {
+      const repair = this.getUnitById().get(sapper.repairTargetId);
       targetVeh =
-        this.units.find(
-          (v) =>
-            v.id === sapper.repairTargetId &&
-            v.team === sapper.team &&
-            v.isVehicle &&
-            v.posture !== 'dead' &&
-            (v.hp < v.maxHp || v.tracksDamaged || v.turretDamaged || v.engineDamaged)
-        ) || null;
+        repair &&
+        repair.team === sapper.team &&
+        repair.isVehicle &&
+        repair.posture !== 'dead' &&
+        (repair.hp < repair.maxHp || repair.tracksDamaged || repair.turretDamaged || repair.engineDamaged)
+          ? repair
+          : null;
       if (!targetVeh) sapper.repairTargetId = null;
     }
 
@@ -5150,7 +5163,8 @@ export class DefiladeSim {
 
   private updateRescueBehavior(u: Unit, dt: number, threatPos: Vec2 | null): boolean {
     if (u.draggingUnitId) {
-      const patient = this.units.find((x) => x.id === u.draggingUnitId && x.posture === 'downed');
+      const patientFound = this.getUnitById().get(u.draggingUnitId);
+      const patient = patientFound && patientFound.posture === 'downed' ? patientFound : undefined;
       if (!patient) {
         u.draggingUnitId = null;
         return false;
@@ -5689,12 +5703,22 @@ export class DefiladeSim {
           other.stealthLevel > 0.35 && other.stealthBrokenTimer <= 0 && !litByFlare && other.reconMarkedTimer <= 0
             ? Math.max(95, 235 * (1 - other.stealthLevel * 0.58))
             : Infinity;
+        // Ally-spotting relay via the unit spatial hash: effective ally vision is bounded
+        // by the stealth cap, and max blueprint vision (410) bounds the uncapped case.
+        const allyScanRadius = stealthRangeCap === Infinity ? 460 : stealthRangeCap;
+        const nearbyAllies = this.unitHash.queryRect(
+          other.x - allyScanRadius,
+          other.y - allyScanRadius,
+          other.x + allyScanRadius,
+          other.y + allyScanRadius,
+          this.allyScanScratch
+        );
         const enemySpotted =
           (d <= Math.min(u.visionRange * visionMult + 55, stealthRangeCap)) ||
           other.revealTimer > 0 ||
           other.reconMarkedTimer > 0 ||
           litByFlare ||
-          this.units.some(
+          nearbyAllies.some(
             (ally) =>
               ally.team === 'enemy' &&
               ally.posture !== 'dead' &&
@@ -5709,9 +5733,8 @@ export class DefiladeSim {
     };
 
     if (u.targetUnitId) {
-      const locked = this.units.find(
-        (x) => x.id === u.targetUnitId && x.posture !== 'dead' && x.posture !== 'downed'
-      );
+      const found = this.getUnitById().get(u.targetUnitId);
+      const locked = found && found.posture !== 'dead' && found.posture !== 'downed' ? found : undefined;
       if (
         locked &&
         dist(u.x, u.y, locked.x, locked.y) <= u.weaponRange * 1.15 &&
@@ -5726,8 +5749,15 @@ export class DefiladeSim {
     let best: Unit | null = null;
     let bestScore = -Infinity;
     const scanRange = u.weaponRange * (isIndirect ? 1.0 : 1.22);
+    const candidates = this.unitHash.queryRect(
+      u.x - scanRange,
+      u.y - scanRange,
+      u.x + scanRange,
+      u.y + scanRange,
+      this.targetScanScratch
+    );
 
-    for (const other of this.units) {
+    for (const other of candidates) {
       if (other.team === u.team || other.posture === 'dead' || other.posture === 'downed') continue;
       const d = dist(u.x, u.y, other.x, other.y);
       if (d > scanRange || d < u.minRange) continue;
@@ -5912,7 +5942,8 @@ export class DefiladeSim {
 
       // APS Hard-Kill interception on incoming RPG rockets!
       if (p.apsInterceptable) {
-        const apsVeh = this.units.find(
+        const apsCandidates = this.unitHash.queryRect(p.x - 42, p.y - 42, p.x + 42, p.y + 42, this.targetScanScratch);
+        const apsVeh = apsCandidates.find(
           (u) =>
             u.team !== p.team &&
             u.isVehicle &&
@@ -6464,7 +6495,7 @@ export class DefiladeSim {
 
     if (u.hp <= 0) {
       if (u.garrisonedInId) {
-        const b = this.covers.find((c) => c.id === u.garrisonedInId);
+        const b = this.getCoverById().get(u.garrisonedInId);
         if (b && b.occupantIds) {
           b.occupantIds = b.occupantIds.filter((id) => id !== u.id);
           if (b.occupantIds.length === 0) b.garrisonTeam = undefined;
@@ -6496,7 +6527,7 @@ export class DefiladeSim {
     u.selected = false;
     u.koTimer = 0.45;
     if (u.draggingUnitId) {
-      const p = this.units.find((x) => x.id === u.draggingUnitId);
+      const p = this.getUnitById().get(u.draggingUnitId);
       if (p) p.rescuerId = null;
       u.draggingUnitId = null;
     }
@@ -6506,7 +6537,7 @@ export class DefiladeSim {
     }
 
     if (u.garrisonedInId) {
-      const b = this.covers.find((c) => c.id === u.garrisonedInId);
+      const b = this.getCoverById().get(u.garrisonedInId);
       if (b && b.occupantIds) {
         b.occupantIds = b.occupantIds.filter((id) => id !== u.id);
         if (b.occupantIds.length === 0) b.garrisonTeam = undefined;
@@ -6700,6 +6731,16 @@ export class DefiladeSim {
   private coverByIdSource: CoverObject[] | null = null;
 
   /** Id→cover index; rebuilt lazily when the covers array is replaced or grows. */
+  private getUnitById(): Map<string, Unit> {
+    if (!this.unitByIdCache || this.unitByIdSource !== this.units || this.unitByIdCache.size !== this.units.length) {
+      const map = new Map<string, Unit>();
+      for (const u of this.units) map.set(u.id, u);
+      this.unitByIdCache = map;
+      this.unitByIdSource = this.units;
+    }
+    return this.unitByIdCache;
+  }
+
   private getCoverById(): Map<string, CoverObject> {
     if (!this.coverByIdCache || this.coverByIdSource !== this.covers || this.coverByIdCache.size !== this.covers.length) {
       const map = new Map<string, CoverObject>();
@@ -7209,7 +7250,7 @@ export class DefiladeSim {
           this.popEnemyDefensiveSmoke(u);
 
           if (u.garrisonedInId) {
-            const gCover = this.covers.find((c) => c.id === u.garrisonedInId);
+            const gCover = this.getCoverById().get(u.garrisonedInId);
             if (gCover && gCover.hp < gCover.maxHp * 0.35) {
               this.evacuateBuilding(gCover.id, false);
             } else {
