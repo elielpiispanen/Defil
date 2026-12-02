@@ -1,5 +1,6 @@
 import React from 'react';
 import {
+  ALL_BUILDING_STYLES,
   BUILDING_CATEGORIES,
   BUILDING_SPECS,
   getBuildingsByCategory,
@@ -74,7 +75,7 @@ export function MapEditorOverlay({
       ? `Drawing ${activeBrush.replace('_', ' ')} (${polylineVertexCount} pts) · Click next corner · Double-click / Enter to build · Backspace undo · RMB cancel`
       : `Click-drag a line OR click multi-point corners to draw ${activeBrush.replace('_', ' ')} · Endpoints auto-snap · ${customCount} features`
     : activeBrush === 'building'
-      ? `LMB to place ${activeSpec.label} · Q/E cycle 18 building styles · ${activeSpec.tacticalNote}`
+      ? `LMB to place ${activeSpec.label} · Q/E cycle ${ALL_BUILDING_STYLES.length} building styles · ${activeSpec.tacticalNote}`
       : isRotatable
         ? `LMB to place ${activeBrush.replace('_', ' ')} · Press R or Shift+Wheel to rotate · WASD / MMB pan · ${customCount} features`
         : `LMB click/drag to place ${activeBrush.replace('_', ' ')} · WASD / MMB pan · Scroll zoom · ${customCount} features on map`;

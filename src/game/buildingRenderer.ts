@@ -724,6 +724,186 @@ export function drawArchitecturalBuilding(
     // Cantilevered steel platform canopy along SW trackside
     drawIsoPrism(ctx, c.x, c.y + h * 0.28, w * 0.96, h * 0.28, 15 * heightMult, 3.5, camera, vw, vh, '#6a7276', '#4d5457', '#7b8387');
     topRoofY = midY - (baseWallH + 12) * z;
+  } else if (style === 'slab_block') {
+    // Long prefab concrete slab apartment block with repeating window bands & roof bulkhead
+    const wallL = isDesert ? '#b29c78' : '#7e7c74';
+    const wallR = isDesert ? '#8b7756' : '#57554e';
+    const roofC = isDesert ? '#9a8562' : '#5c5f5d';
+    const p = drawIsoPrism(ctx, c.x, c.y, w, h * 0.86, 0, baseWallH, camera, vw, vh, wallL, wallR, roofC);
+    drawWallWindows(ctx, p.b4, p.b3, p.hPx, c.floors || 4, 7, z, flash, stage);
+    drawWallWindows(ctx, p.b3, p.b2, p.hPx, c.floors || 4, 2, z, false, stage);
+    if (stage !== 'gutted') {
+      drawIsoPrism(ctx, c.x + w * 0.18, c.y, 18, 14, baseWallH, 9, camera, vw, vh, '#6a6c68', '#4c4e4b', '#7b7e79');
+    }
+    topRoofY = midY - (baseWallH + 6) * z;
+  } else if (style === 'tenement') {
+    // Weathered old tenement walk-up with sagging balconies & laundry lines
+    const wallL = isDesert ? '#a98f6a' : '#8a7a68';
+    const wallR = isDesert ? '#83704f' : '#635548';
+    const p = drawIsoPrism(ctx, c.x, c.y, w, h, 0, baseWallH, camera, vw, vh, wallL, wallR, '#5e564c');
+    drawWallWindows(ctx, p.b4, p.b3, p.hPx, c.floors || 3, 4, z, flash, stage, '#2a2a26');
+    drawWallWindows(ctx, p.b3, p.b2, p.hPx, c.floors || 3, 3, z, false, stage, '#232320');
+    // Projecting balcony ledges on the sunlit wall
+    if (z > 0.3 && stage !== 'gutted') {
+      ctx.fillStyle = '#4f463c';
+      for (let f = 1; f < (c.floors || 3); f++) {
+        const by = p.b4.y - p.hPx * (f / (c.floors || 3));
+        ctx.fillRect(p.b4.x + 2 * z, by, (p.b3.x - p.b4.x) * 0.72, 3 * z);
+      }
+    }
+    topRoofY = midY - baseWallH * z;
+  } else if (style === 'mosque') {
+    // Mosque: low prayer hall, ribbed dome on drum & slender minaret (+18% vision)
+    const wallL = isDesert ? '#c3ab84' : '#a29a8a';
+    const wallR = isDesert ? '#967f5c' : '#787164';
+    const hall = drawIsoPrism(ctx, c.x - w * 0.08, c.y + h * 0.06, w * 0.78, h * 0.78, 0, baseWallH, camera, vw, vh, wallL, wallR, '#5d5a52');
+    drawWallWindows(ctx, hall.b4, hall.b3, hall.hPx, 1, 4, z, flash, stage, '#2c3038');
+    if (stage !== 'gutted') {
+      const domeC = worldToScreen(c.x - w * 0.08, c.y + h * 0.06, baseWallH + 6, camera, vw, vh);
+      ctx.fillStyle = isDesert ? '#3f7a6d' : '#3a6a60';
+      ctx.strokeStyle = '#20413a';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.arc(domeC.x, domeC.y, 14 * z, Math.PI, 0);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+    }
+    const minBase = worldToScreen(c.x + w * 0.34, c.y - h * 0.24, 0, camera, vw, vh);
+    drawCylinderTower(ctx, minBase.x, minBase.y, 6, (baseWallH + 34) * heightMult, z, '#b5a480', '#867558', '#8d7a5c');
+    if (stage !== 'gutted') {
+      ctx.fillStyle = isDesert ? '#3f7a6d' : '#3a6a60';
+      ctx.beginPath();
+      ctx.arc(minBase.x, minBase.y - (baseWallH + 36) * heightMult * z, 3.4 * z, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    topRoofY = midY - (baseWallH + 34) * heightMult * z;
+  } else if (style === 'police_station') {
+    // Reinforced two-story precinct strongpoint with barred windows & rooftop aerial
+    const p = drawIsoPrism(ctx, c.x, c.y, w, h, 0, baseWallH, camera, vw, vh, '#8f8d85', '#68665f', '#565c5e');
+    drawWallWindows(ctx, p.b4, p.b3, p.hPx, 2, 4, z, flash, stage, '#20313c');
+    drawWallWindows(ctx, p.b3, p.b2, p.hPx, 2, 3, z, false, stage, '#1b2830');
+    // Roof perimeter parapet + aerial mast
+    if (stage !== 'gutted') {
+      const mast = worldToScreen(c.x - w * 0.2, c.y + h * 0.1, baseWallH, camera, vw, vh);
+      ctx.strokeStyle = '#cbd5e1';
+      ctx.lineWidth = Math.max(1, 1.4 * z);
+      ctx.beginPath();
+      ctx.moveTo(mast.x, mast.y);
+      ctx.lineTo(mast.x, mast.y - 16 * z);
+      ctx.stroke();
+      ctx.fillStyle = '#3b4a52';
+      ctx.fillRect(mast.x - 1.6 * z, mast.y - 19 * z, 3.2 * z, 3.2 * z);
+    }
+    topRoofY = midY - (baseWallH + 6) * z;
+  } else if (style === 'bazaar') {
+    // Covered bazaar: low market hall with striped awning arcades & colonnade front
+    const p = drawIsoPrism(ctx, c.x, c.y, w, h, 0, baseWallH * 0.8, camera, vw, vh, isDesert ? '#b09268' : '#8a6f56', isDesert ? '#866e4c' : '#64503d', '#5a564e');
+    drawWallWindows(ctx, p.b4, p.b3, p.hPx, 1, 5, z, flash, stage, '#2e2a24');
+    // Awning stalls along the sunlit arcade
+    if (z > 0.3 && stage !== 'gutted') {
+      const awnH = p.hPx * 0.55;
+      for (let t = 0.18; t <= 0.82; t += 0.32) {
+        const ax = p.b4.x + (p.b3.x - p.b4.x) * t;
+        const ay = p.b4.y + (p.b3.y - p.b4.y) * t;
+        ctx.fillStyle = t < 0.5 ? '#7c3f38' : '#3b5c6b';
+        ctx.beginPath();
+        ctx.moveTo(ax - 12 * z, ay - awnH);
+        ctx.lineTo(ax + 12 * z, ay - awnH);
+        ctx.lineTo(ax + 10 * z, ay - awnH + 8 * z);
+        ctx.lineTo(ax - 10 * z, ay - awnH + 8 * z);
+        ctx.closePath();
+        ctx.fill();
+        ctx.strokeStyle = 'rgba(235, 232, 222, 0.4)';
+        ctx.lineWidth = Math.max(0.7, 1 * z);
+        ctx.setLineDash([3 * z, 3 * z]);
+        ctx.stroke();
+        ctx.setLineDash([]);
+      }
+    }
+    topRoofY = midY - (baseWallH * 0.8 + 8) * z;
+  } else if (style === 'villa') {
+    // Walled family villa: perimeter compound wall around a two-story house core
+    ctx.strokeStyle = isDesert ? '#a38c66' : '#77705f';
+    ctx.lineWidth = Math.max(1.4, 2.6 * z);
+    ctx.strokeRect(c1.x, c1.y, c2.x - c1.x, c3.y - c1.y);
+    const core = drawIsoPrism(ctx, c.x, c.y - h * 0.08, w * 0.62, h * 0.58, 0, baseWallH, camera, vw, vh, isDesert ? '#bd9f74' : '#9b9182', isDesert ? '#977f59' : '#736a5c', '#5e564c');
+    drawWallWindows(ctx, core.b4, core.b3, core.hPx, 2, 3, z, flash, stage, '#262c30');
+    if (stage !== 'gutted') {
+      drawPitchedRoof(ctx, c.x, c.y - h * 0.08, w * 0.66, h * 0.62, baseWallH, 11, camera, vw, vh, isDesert ? '#9c7853' : '#8c5a44', isDesert ? '#7a5c3e' : '#6a4232', '#8a7a68');
+    }
+    topRoofY = midY - (baseWallH + 11) * z;
+  } else if (style === 'granary') {
+    // Thick-walled village granary with corner buttresses & ventilation slots
+    const p = drawIsoPrism(ctx, c.x, c.y, w, h, 0, baseWallH, camera, vw, vh, isDesert ? '#ac9570' : '#948a76', isDesert ? '#84714f' : '#6d6555', '#615c50');
+    if (z > 0.3) {
+      ctx.fillStyle = '#2a2620';
+      for (let v = 0; v < 3; v++) {
+        const vx = p.b4.x + (p.b3.x - p.b4.x) * (0.3 + v * 0.2);
+        const vy = p.b4.y + (p.b3.y - p.b4.y) * (0.3 + v * 0.2) - p.hPx * 0.68;
+        ctx.fillRect(vx - 2 * z, vy - 2.4 * z, 4 * z, 4.8 * z);
+      }
+    }
+    if (stage !== 'gutted') {
+      drawPitchedRoof(ctx, c.x, c.y, w + 3, h + 3, baseWallH, 10, camera, vw, vh, '#6b5a44', '#4c3f30', '#948a76');
+    }
+    topRoofY = midY - (baseWallH + 10) * z;
+  } else if (style === 'warehouse') {
+    // Wide freight depot hall with corrugated roof ribs & roller shutter doors
+    const wallH = baseWallH * 0.72;
+    const p = drawIsoPrism(ctx, c.x, c.y, w, h, 0, wallH, camera, vw, vh, '#7d7f7a', '#5a5c58', '#586064');
+    // Corrugated roof rib lines
+    if (z > 0.3 && stage !== 'gutted') {
+      ctx.strokeStyle = 'rgba(28, 33, 36, 0.4)';
+      ctx.lineWidth = Math.max(0.7, 1 * z);
+      for (let t = 0.12; t <= 0.92; t += 0.13) {
+        const rx1 = p.b1.x + (p.b2.x - p.b1.x) * t;
+        const ry1 = p.b1.y + (p.b2.y - p.b1.y) * t - p.hPx;
+        const rx2 = p.b4.x + (p.b3.x - p.b4.x) * t;
+        const ry2 = p.b4.y + (p.b3.y - p.b4.y) * t - p.hPx;
+        ctx.beginPath();
+        ctx.moveTo(rx1, ry1);
+        ctx.lineTo(rx2, ry2);
+        ctx.stroke();
+      }
+    }
+    // Roller shutter doors on the sunlit wall
+    if (z > 0.3) {
+      ctx.fillStyle = flash ? '#fde047' : '#2b3033';
+      for (const t of [0.3, 0.7]) {
+        const dx = p.b4.x + (p.b3.x - p.b4.x) * t;
+        const dy = p.b4.y + (p.b3.y - p.b4.y) * t;
+        ctx.fillRect(dx - 9 * z, dy - wallH * z * 0.6, 18 * z, wallH * z * 0.6);
+      }
+    }
+    topRoofY = midY - wallH * z;
+  } else if (style === 'comms_station') {
+    // Small comms relay bunker with lattice antenna mast & parabolic dish (+28% vision, +8% range)
+    const p = drawIsoPrism(ctx, c.x, c.y, w, h, 0, baseWallH * 0.8, camera, vw, vh, '#8b9194', '#646a6d', '#5c666a');
+    drawWallWindows(ctx, p.b4, p.b3, p.hPx, 1, 2, z, flash, stage, '#22323c');
+    const mastBase = worldToScreen(c.x + w * 0.22, c.y - h * 0.2, 0, camera, vw, vh);
+    const mastTop = 46 * heightMult;
+    ctx.strokeStyle = '#9aa5aa';
+    ctx.lineWidth = Math.max(1, 1.6 * z);
+    ctx.beginPath();
+    ctx.moveTo(mastBase.x, mastBase.y);
+    ctx.lineTo(mastBase.x, mastBase.y - mastTop * z);
+    ctx.moveTo(mastBase.x - 5 * z, mastBase.y);
+    ctx.lineTo(mastBase.x, mastBase.y - mastTop * 0.5 * z);
+    ctx.moveTo(mastBase.x + 5 * z, mastBase.y);
+    ctx.lineTo(mastBase.x, mastBase.y - mastTop * 0.5 * z);
+    ctx.stroke();
+    if (stage !== 'gutted') {
+      const dishY = mastBase.y - mastTop * 0.72 * z;
+      ctx.fillStyle = '#d6dde1';
+      ctx.strokeStyle = '#39454b';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.ellipse(mastBase.x - 6 * z, dishY, 6.5 * z, 4.2 * z, -0.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+    }
+    topRoofY = mastBase.y - mastTop * z;
   } else {
     // Pre-Ruined Masonry Shell & Collapsed Corner Facade (ruin_shell / ruin_corner)
     const wallH = (style === 'ruin_corner' ? 28 : 20) * heightMult * z;

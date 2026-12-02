@@ -1526,8 +1526,8 @@ test('Universal Force Fire lets selected units fire on ground/fuel tanks, suppre
 // TURN 8 ARCHITECTURAL VARIETY & TACTICAL TERRAIN FUNNEL TESTS
 // =========================================================================
 
-test('18 distinct building archetypes span 6 categories and progress through 4 damage stages degrading cover & disabling traits', () => {
-  assert.equal(ALL_BUILDING_STYLES.length, 18, 'Must define all 18 architectural building styles');
+test('27 distinct building archetypes span 6 categories and progress through 4 damage stages degrading cover & disabling traits', () => {
+  assert.equal(ALL_BUILDING_STYLES.length, 27, 'Must define all 27 architectural building styles');
   assert.equal(BUILDING_CATEGORIES.length, 6, 'Must define all 6 building categories');
 
   for (const style of ALL_BUILDING_STYLES) {
@@ -1660,9 +1660,10 @@ test('All 5 theaters generate distinct architectural buildings, marshes, rock ri
     );
   }
 
-  assert.ok(
-    globalStyles.size >= 16,
-    `Across all 5 theaters, nearly all 18 building styles must appear naturally (found ${globalStyles.size})`
+  assert.equal(
+    globalStyles.size,
+    ALL_BUILDING_STYLES.length,
+    `Across all 5 theaters, every building style must appear naturally (found ${globalStyles.size}/${ALL_BUILDING_STYLES.length})`
   );
 
   // River Crossing mid-river island is dry & passable by vehicles while surrounding river stays impassable
