@@ -43,6 +43,20 @@ import {
   WORLD_W,
 } from './maps';
 import { CoverSpatialHash } from './spatialHash';
+import { buildDefensePlan, roleOfKind, type DefensePlan, type Strongpoint } from './ai/defensePlan';
+import {
+  StrongpointMonitor,
+  type StrongpointSnapshot,
+  type StrongpointState,
+} from './ai/strongpointState';
+import { CounterattackManager, type CounterattackView } from './ai/counterattack';
+import {
+  GarrisonPicker,
+  contactAlignment,
+  damageStageOf,
+  scoreRuntimeSlot,
+} from './ai/garrisonPicker';
+import { distPointToSegment } from './ai/defensePlan';
 import type {
   AerialDrone,
   AfterActionReport,
@@ -290,6 +304,22 @@ export class DefiladeSim {
   /** Chassis-weighted flow-field navigation over the 32-unit grid (built per battle) */
   public nav: Navigation | null = null;
 
+  /** Deterministic defense plan (strongpoints / sectors / avenues / fort plan), built once per battle */
+  public defensePlan: DefensePlan | null = null;
+  public spMonitor = new StrongpointMonitor();
+  public caManager = new CounterattackManager();
+  public garrisonPicker = new GarrisonPicker();
+  /** Debug overlay switch for strongpoints / sectors / avenues / slot heatmap / counterattacks */
+  public showDefenseDebug = false;
+  /** Last-known player contact position (AI-visible only, no fog reading), expires after ~25 s */
+  public lastKnownContact: Vec2 | null = null;
+  private lastKnownContactTimer = 0;
+  private spUpdateTimer = 0;
+  private spRelocTimer = 0;
+  public enemyDefenseDepth: 1 | 2 | 3 = 2;
+  public enemyCaAggression = 0.5;
+  public enemyGarrisonRatio = -1;
+
   /** Per-map OPFOR operational lane anchors (moved out of global constants) */
   public get opforFrontlineLanes(): Vec2[] {
     return this.map.opforFrontlineLanes;
@@ -456,7 +486,14 @@ export class DefiladeSim {
     this.enemyDoctrine = setup.enemyDoctrine ?? 'balanced';
     this.enemyPosture = setup.enemyPosture ?? 'adaptive';
     this.enemyReserveRatio = clamp(setup.enemyReserveRatio ?? 0.35, 0, 0.6);
+    this.enemyDefenseDepth = setup.enemyDefenseDepth ?? 2;
+    this.enemyCaAggression = clamp(setup.enemyCaAggression ?? 0.5, 0, 1);
+    this.enemyGarrisonRatio = setup.enemyGarrisonRatio ?? -1;
     this.enemyReserveAlerted = false;
+    this.lastKnownContact = null;
+    this.lastKnownContactTimer = 0;
+    this.spUpdateTimer = 0;
+    this.spRelocTimer = 0;
     this.enemyAiState = this.enemyPosture === 'aggressive' ? 'assault' : 'hold';
     this.phase = targetPhase;
 
@@ -473,6 +510,7 @@ export class DefiladeSim {
     if (computeBridge.supported) {
       computeBridge.buildNavigation(this.map, this.weather, this.covers, this.smokes);
     }
+    this.rebuildDefensePlan();
     const sourceMarshes =
       setup.customMarshes && setup.customMarshes.length > 0 ? setup.customMarshes : this.map.marshes;
     this.marshes = sourceMarshes.map((m) => ({ ...m }));
@@ -1088,10 +1126,13 @@ export class DefiladeSim {
     );
 
     let garrisonedCount = 0;
-    const maxPreGarrison =
-      this.enemyDoctrine === 'entrenched_defense'
-        ? Math.ceil(enemyFrontline.length * 0.8)
-        : Math.max(2, Math.floor(enemyFrontline.length * 0.45));
+    const garrisonFraction =
+      this.enemyGarrisonRatio >= 0
+        ? this.enemyGarrisonRatio
+        : this.enemyDoctrine === 'entrenched_defense'
+          ? 0.8
+          : 0.45;
+    const maxPreGarrison = Math.max(2, Math.ceil(enemyFrontline.length * garrisonFraction));
 
     for (const u of enemyFrontline) {
       // Ensure unit starts strictly inside OPFOR NE zone
@@ -1106,16 +1147,36 @@ export class DefiladeSim {
         const maxGarrDist = this.enemyDoctrine === 'entrenched_defense' ? 540 : 340;
         const prefersOverwatch =
           u.kind === 'sniper' || u.kind === 'observer' || u.kind === 'at_trooper' || u.kind === 'mg_gunner';
-        const nearBld =
-          garrisonedCount < maxPreGarrison
-            ? neGarrisons
-                .filter((b) => this.canUnitGarrisonBuilding(u, b) && dist(u.x, u.y, b.x, b.y) <= maxGarrDist)
-                .sort((a, b) => {
-                  const scoreA = dist(u.x, u.y, a.x, a.y) - (prefersOverwatch ? (a.visionBonus ?? 0) * 650 : 0);
-                  const scoreB = dist(u.x, u.y, b.x, b.y) - (prefersOverwatch ? (b.visionBonus ?? 0) * 650 : 0);
-                  return scoreA - scoreB;
-                })[0]
-            : undefined;
+        let nearBld: CoverObject | undefined;
+        if (this.defensePlan && garrisonedCount < maxPreGarrison) {
+          const maxDepth = this.enemyDoctrine === 'entrenched_defense' ? this.enemyDefenseDepth : 3;
+          const occupancyOf = this.makeOccupancyFn();
+          const pick = this.garrisonPicker.pick(
+            u,
+            this.defensePlan,
+            {
+              now: 0,
+              covers: this.covers,
+              contactPos: this.map.playerHq,
+              occupancyOf,
+              filterSlot: (sp) => sp.tier <= maxDepth,
+            },
+            maxGarrDist
+          );
+          if (pick && this.canUnitGarrisonBuilding(u, pick.cover)) {
+            nearBld = pick.cover;
+            this.garrisonPicker.reserve(u.id, pick.cover.id, 0);
+          }
+        }
+        if (!nearBld && garrisonedCount < maxPreGarrison) {
+          nearBld = neGarrisons
+            .filter((b) => this.canUnitGarrisonBuilding(u, b) && dist(u.x, u.y, b.x, b.y) <= maxGarrDist)
+            .sort((a, b) => {
+              const scoreA = dist(u.x, u.y, a.x, a.y) - (prefersOverwatch ? (a.visionBonus ?? 0) * 650 : 0);
+              const scoreB = dist(u.x, u.y, b.x, b.y) - (prefersOverwatch ? (b.visionBonus ?? 0) * 650 : 0);
+              return scoreA - scoreB;
+            })[0];
+        }
         if (nearBld) {
           this.garrisonUnitInBuilding(u, nearBld);
           garrisonedCount++;
@@ -1735,6 +1796,7 @@ export class DefiladeSim {
     if (computeBridge.supported) {
       computeBridge.buildNavigation(this.map, this.weather, this.covers, this.smokes);
     }
+    this.rebuildDefensePlan();
     this.marshes = this.map.marshes.map((m) => ({ ...m }));
     this.mines = this.map.initialMines.map((seed) => ({
       id: `mine_${this.nextId++}`,
@@ -3452,6 +3514,16 @@ export class DefiladeSim {
         this.fogUpdateTimer = 0.1;
         this.fog.update('player', this.units, this.drones, this.flares, this.lighting, false, this.weather);
       }
+    }
+
+    // Defense-plan runtime: strongpoint state machine + contact tracking (1 Hz), CA tasks per tick
+    if (this.defensePlan) {
+      this.spUpdateTimer -= simDt;
+      if (this.spUpdateTimer <= 0) {
+        this.spUpdateTimer = 1;
+        this.updateDefenseState();
+      }
+      this.caManager.update(this.buildCaView(), simDt, this.defensePlan, this.spStateMap());
     }
 
     // Keep the compute worker's cover/smoke snapshot fresh for LoS fan rendering (0.5 Hz)
@@ -6549,6 +6621,8 @@ export class DefiladeSim {
 
   /** Finds an intact fallback trench, dugout, or building positioned closer to Enemy HQ than `u`. */
   private findEnemyFallbackCover(u: Unit, minStepBack = 70): CoverObject | null {
+    const chained = this.findFallbackChainCover(u, minStepBack);
+    if (chained) return chained;
     const hq = this.map.enemyHq;
     const curDistHq = dist(u.x, u.y, hq.x, hq.y);
     let best: CoverObject | null = null;
@@ -6590,6 +6664,266 @@ export class DefiladeSim {
     });
     u.calloutText = 'SMOKE & FALLBACK';
     u.calloutTimer = 1.6;
+  }
+
+  public rebuildDefensePlan(): void {
+    this.defensePlan = buildDefensePlan(this.map, this.covers);
+    this.spMonitor.reset(this.defensePlan);
+    this.caManager.reset();
+    this.garrisonPicker.clear();
+  }
+
+  private spStateMap(): Map<string, StrongpointState> {
+    const states = new Map<string, StrongpointState>();
+    for (const [id, entry] of this.spMonitor.states) states.set(id, entry.state);
+    return states;
+  }
+
+  private makeOccupancyFn(): (coverId: string) => number {
+    const occupancy = new Map<string, number>();
+    for (const c of this.covers) {
+      const n = c.occupantIds?.length ?? 0;
+      if (n > 0) occupancy.set(c.id, n);
+    }
+    return (coverId: string) => occupancy.get(coverId) ?? 0;
+  }
+
+  private buildCaView(): CounterattackView {
+    return {
+      units: this.units,
+      covers: this.covers,
+      playing: this.phase === 'playing',
+      posture: this.enemyPosture,
+      caAggression: this.enemyCaAggression,
+      localPower: (team, x, y, radius) => {
+        let pw = 0;
+        for (const u of this.units) {
+          if (u.team !== team || u.isStructure || u.posture === 'dead' || u.posture === 'downed') continue;
+          if (dist(u.x, u.y, x, y) > radius) continue;
+          pw += Math.max(20, u.hp) * (u.isVehicle ? 2.2 : 1) * (u.routed ? 0.2 : 1);
+        }
+        return pw;
+      },
+      popSmoke: (u) => this.popEnemyDefensiveSmoke(u),
+      fireMortar: (x, y) => {
+        this.triggerSupportPower('artillery', x, y, 'enemy');
+      },
+      log: (text) => this.logBattleEvent('position', text, 'enemy'),
+      alert: (text) => this.setAlert(text),
+    };
+  }
+
+  private strongpointSnapshot(sp: Strongpoint): StrongpointSnapshot {
+    const playerInf = this.units.filter(
+      (u) => u.team === 'player' && !u.isStructure && !u.isVehicle && u.posture !== 'dead' && u.posture !== 'downed'
+    );
+    let weightedLost = 0;
+    let weightedTotal = 0;
+    let hasDefender = false;
+
+    for (const coverId of sp.keyCoverIds) {
+      const c = this.covers.find((x) => x.id === coverId);
+      if (!c || c.destroyed || c.hp <= 0) continue;
+      const isTrench = c.kind === 'trench';
+      const weight = isTrench
+        ? Math.max(24, c.x2 !== undefined ? Math.hypot(c.x2 - c.x, (c.y2 ?? c.y) - c.y) : c.radius * 2)
+        : 40;
+      weightedTotal += weight;
+
+      let playerOn = false;
+      if (isTrench && c.x2 !== undefined && c.y2 !== undefined) {
+        for (const p of playerInf) {
+          if (dist(p.x, p.y, sp.x, sp.y) > sp.radius + 80) continue;
+          if (distPointToSegment(p.x, p.y, c.x, c.y, c.x2, c.y2) <= 24) {
+            playerOn = true;
+            break;
+          }
+        }
+      } else {
+        for (const p of playerInf) {
+          if (dist(p.x, p.y, c.x, c.y) <= 24) {
+            playerOn = true;
+            break;
+          }
+        }
+        if (!playerOn && c.garrisonTeam === 'player' && (c.occupantIds?.length ?? 0) > 0) playerOn = true;
+      }
+      if (playerOn) weightedLost += weight;
+      if (!isTrench && c.garrisonTeam === 'enemy' && (c.occupantIds?.length ?? 0) > 0) hasDefender = true;
+    }
+
+    let hostilePower = 0;
+    let defenderPower = 0;
+    for (const u of this.units) {
+      if (u.isStructure || u.posture === 'dead' || u.posture === 'downed') continue;
+      if (dist(u.x, u.y, sp.x, sp.y) > sp.radius + 24) continue;
+      const pw = Math.max(20, u.hp) * (u.isVehicle ? 2.2 : 1);
+      if (u.team === 'player') {
+        hostilePower += pw;
+      } else if (!u.routed) {
+        defenderPower += pw;
+        if (dist(u.x, u.y, sp.x, sp.y) <= 90 || u.garrisonedInId) hasDefender = true;
+      }
+    }
+
+    return {
+      id: sp.id,
+      lossFraction: weightedTotal > 0 ? weightedLost / weightedTotal : 0,
+      hasDefender,
+      hostilePower,
+      defenderPower,
+    };
+  }
+
+  private updateDefenseState(): void {
+    const plan = this.defensePlan;
+    if (!plan) return;
+
+    let cx = 0;
+    let cy = 0;
+    let contactCount = 0;
+    for (const p of this.units) {
+      if (p.team !== 'player' || p.isStructure || p.posture === 'dead' || p.posture === 'downed') continue;
+      for (const e of this.units) {
+        if (e.team !== 'enemy' || e.isStructure || e.posture === 'dead') continue;
+        if (dist(p.x, p.y, e.x, e.y) <= Math.max(p.weaponRange, 320)) {
+          cx += p.x;
+          cy += p.y;
+          contactCount++;
+          break;
+        }
+      }
+    }
+    if (contactCount > 0) {
+      this.lastKnownContact = { x: cx / contactCount, y: cy / contactCount };
+      this.lastKnownContactTimer = 25;
+    } else {
+      this.lastKnownContactTimer -= 1;
+      if (this.lastKnownContactTimer <= 0) this.lastKnownContact = null;
+    }
+
+    const snapshots = plan.strongpoints.map((sp) => this.strongpointSnapshot(sp));
+    const events = this.spMonitor.update(snapshots, 1);
+    for (const ev of events) {
+      const sp = plan.strongpoints.find((s) => s.id === ev.id);
+      if (!sp) continue;
+      if (ev.to === 'lost') {
+        this.logBattleEvent('position', `Strongpoint ${sp.label} lost`, 'enemy');
+        this.setAlert(`Strongpoint ${sp.label} lost`);
+      } else if (ev.retaken) {
+        this.logBattleEvent('position', `Strongpoint ${sp.label} retaken`, 'enemy');
+        this.setAlert(`Strongpoint ${sp.label} retaken`);
+      }
+    }
+
+    this.spRelocTimer -= 1;
+    if (this.spRelocTimer <= 0) {
+      this.spRelocTimer = 4;
+      this.relocateStaleGarrisons();
+    }
+  }
+
+  private relocateStaleGarrisons(): void {
+    const plan = this.defensePlan;
+    if (!plan || !this.lastKnownContact) return;
+    const occupancyOf = this.makeOccupancyFn();
+    for (const u of this.units) {
+      if (u.team !== 'enemy' || !u.garrisonedInId || u.routed || u.posture !== 'garrisoned') continue;
+      const staggerKey = u.id.charCodeAt(u.id.length - 1) || 0;
+      if ((staggerKey + Math.floor(this.elapsedSec)) % 2 !== 0) continue;
+      const b = this.covers.find((c) => c.id === u.garrisonedInId);
+      if (!b || b.hp < b.maxHp * 0.35) continue;
+
+      let slot = null;
+      let sp = null;
+      for (const s of plan.strongpoints) {
+        const sl = s.garrisonSlots.find((g) => g.coverId === b.id);
+        if (sl) {
+          slot = sl;
+          sp = s;
+          break;
+        }
+      }
+      if (!slot || !sp) continue;
+
+      const align = contactAlignment(slot, sp.expectedThreatBearing, this.lastKnownContact);
+      if (align >= 0.5) continue;
+      const currentScore = scoreRuntimeSlot(
+        slot,
+        sp.expectedThreatBearing,
+        roleOfKind(u.kind),
+        occupancyOf(b.id),
+        b.occupantCapacity ?? 4,
+        this.lastKnownContact,
+        u,
+        damageStageOf(b)
+      );
+      const pick = this.garrisonPicker.pick(
+        u,
+        plan,
+        { now: this.elapsedSec, covers: this.covers, contactPos: this.lastKnownContact, occupancyOf },
+        700
+      );
+      if (pick && pick.score > currentScore * 1.25) {
+        this.evacuateBuilding(b.id, false);
+        this.garrisonPicker.reserve(u.id, pick.cover.id, this.elapsedSec);
+        u.pendingGarrisonBuildingId = pick.cover.id;
+        u.moveTarget = { x: pick.slot.x, y: pick.slot.y };
+        u.calloutText = 'RELOCATING';
+        u.calloutTimer = 1.4;
+      }
+    }
+  }
+
+  private findFallbackChainCover(u: Unit, minStepBack: number): CoverObject | null {
+    const plan = this.defensePlan;
+    if (!plan) return null;
+
+    let sp: Strongpoint | null = null;
+    let bestD = Infinity;
+    for (const s of plan.strongpoints) {
+      const d = dist(u.x, u.y, s.x, s.y) - s.radius;
+      if (d <= 0 && d < bestD) {
+        bestD = d;
+        sp = s;
+      }
+    }
+    if (!sp) return null;
+
+    const curDistHq = dist(u.x, u.y, this.map.enemyHq.x, this.map.enemyHq.y);
+    const visited = new Set<string>();
+    let cur: Strongpoint | null = sp;
+    while (cur?.fallbackTo && !visited.has(cur.id)) {
+      visited.add(cur.id);
+      const next = plan.strongpoints.find((s) => s.id === cur!.fallbackTo);
+      if (!next) break;
+      const candidates = this.covers.filter(
+        (c) =>
+          next.keyCoverIds.includes(c.id) &&
+          !c.destroyed &&
+          c.hp > 0 &&
+          (c.kind === 'trench' || c.kind === 'dugout' || c.kind === 'pillbox' || c.kind === 'building')
+      );
+      let bestCover: CoverObject | null = null;
+      let bestScore = -Infinity;
+      for (const c of candidates) {
+        const ccx = c.x2 !== undefined ? (c.x + c.x2) * 0.5 : c.x;
+        const ccy = c.y2 !== undefined ? (c.y + c.y2) * 0.5 : c.y;
+        const dHq = dist(ccx, ccy, this.map.enemyHq.x, this.map.enemyHq.y);
+        if (dHq > curDistHq - minStepBack) continue;
+        const dUnit = dist(u.x, u.y, ccx, ccy);
+        if (dUnit > 920) continue;
+        if (!u.isVehicle && c.kind !== 'trench' && !this.canUnitGarrisonBuilding(u, c)) continue;
+        const score = -dUnit;
+        if (score > bestScore) {
+          bestScore = score;
+          bestCover = c;
+        }
+      }
+      if (bestCover) return bestCover;
+      cur = next;
+    }
+    return null;
   }
 
   private updateEnemyCommander(dt: number) {

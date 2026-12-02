@@ -227,6 +227,9 @@ export class IsometricRenderer {
     }
 
     this.drawFrontlineAndSectorRings(ctx, sim, camera, viewportW, viewportH);
+    if (sim.showDefenseDebug && sim.defensePlan) {
+      this.drawDefenseDebug(ctx, sim, camera, viewportW, viewportH);
+    }
 
     const cullPad = 200;
     const isOnScreen = (wx: number, wy: number) => {
@@ -1517,6 +1520,145 @@ export class IsometricRenderer {
     ctx.lineTo(b.x, b.y);
     ctx.stroke();
     ctx.setLineDash([]);
+    ctx.restore();
+  }
+
+  private drawDefenseDebug(
+    ctx: CanvasRenderingContext2D,
+    sim: DefiladeSim,
+    camera: CameraState,
+    vw: number,
+    vh: number
+  ) {
+    const plan = sim.defensePlan!;
+    const z = camera.zoom;
+    const stateColor = (id: string) => {
+      const st = sim.spMonitor.stateOf(id);
+      return st === 'lost' ? '#ef4444' : st === 'contested' ? '#f59e0b' : '#4ade80';
+    };
+
+    ctx.save();
+
+    // Avenues per chassis
+    const chassisColor: Record<string, string> = {
+      infantry: 'rgba(96, 165, 250, 0.55)',
+      wheeled: 'rgba(250, 204, 21, 0.5)',
+      tracked: 'rgba(248, 113, 113, 0.5)',
+    };
+    for (const ave of plan.avenues) {
+      ctx.strokeStyle = chassisColor[ave.chassis] ?? 'rgba(148, 163, 184, 0.5)';
+      ctx.lineWidth = Math.max(1.2, 2 * z);
+      ctx.setLineDash([10 * z, 6 * z]);
+      ctx.beginPath();
+      ave.points.forEach((pt, i) => {
+        const sp = worldToScreen(pt.x, pt.y, 0, camera, vw, vh);
+        if (i === 0) ctx.moveTo(sp.x, sp.y);
+        else ctx.lineTo(sp.x, sp.y);
+      });
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
+
+    // Sectors: reserve hubs
+    for (const sec of plan.sectors) {
+      const p = worldToScreen(sec.reserveHub.x, sec.reserveHub.y, 0, camera, vw, vh);
+      ctx.strokeStyle = 'rgba(147, 197, 253, 0.7)';
+      ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, 26 * z, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.fillStyle = 'rgba(147, 197, 253, 0.9)';
+      ctx.font = `${Math.max(9, 11 * z)}px monospace`;
+      ctx.fillText(sec.name, p.x + 8 * z, p.y - 8 * z);
+    }
+
+    // Strongpoints: radius ring + tier label, colored by state; slot heatmap dots
+    for (const sp of plan.strongpoints) {
+      const p = worldToScreen(sp.x, sp.y, 0, camera, vw, vh);
+      const r = sp.radius * z;
+      ctx.strokeStyle = stateColor(sp.id);
+      ctx.lineWidth = Math.max(1.4, 2.2 * z);
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, r, 0, Math.PI * 2);
+      ctx.stroke();
+
+      // Expected threat bearing ray
+      const tip = worldToScreen(
+        sp.x + Math.cos(sp.expectedThreatBearing) * (sp.radius + 40),
+        sp.y + Math.sin(sp.expectedThreatBearing) * (sp.radius + 40),
+        0,
+        camera,
+        vw,
+        vh
+      );
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.4)';
+      ctx.lineWidth = 1;
+      ctx.setLineDash([4, 4]);
+      ctx.beginPath();
+      ctx.moveTo(p.x, p.y);
+      ctx.lineTo(tip.x, tip.y);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      ctx.fillStyle = stateColor(sp.id);
+      ctx.font = `${Math.max(9, 12 * z)}px monospace`;
+      ctx.fillText(`T${sp.tier} ${sp.label}`, p.x - 14 * z, p.y - r - 5 * z);
+
+      for (const slot of sp.garrisonSlots) {
+        const q = worldToScreen(slot.x, slot.y, 0, camera, vw, vh);
+        const heat = Math.min(1, Math.max(0, slot.score * 2.4));
+        ctx.fillStyle = `rgba(${Math.round(255 - heat * 200)}, ${Math.round(60 + heat * 160)}, 60, 0.75)`;
+        ctx.beginPath();
+        ctx.arc(q.x, q.y, Math.max(2, 3.4 * z), 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      // fallbackTo chain link
+      if (sp.fallbackTo) {
+        const fb = plan.strongpoints.find((s) => s.id === sp.fallbackTo);
+        if (fb) {
+          const q = worldToScreen(fb.x, fb.y, 0, camera, vw, vh);
+          ctx.strokeStyle = 'rgba(148, 163, 184, 0.45)';
+          ctx.lineWidth = 1;
+          ctx.setLineDash([3, 5]);
+          ctx.beginPath();
+          ctx.moveTo(p.x, p.y);
+          ctx.lineTo(q.x, q.y);
+          ctx.stroke();
+          ctx.setLineDash([]);
+        }
+      }
+    }
+
+    // Counterattack arrows by phase
+    const phaseColor: Record<string, string> = {
+      stage: '#94a3b8',
+      support: '#f0c76e',
+      assault: '#ef4444',
+      consolidate: '#4ade80',
+      abort: '#6b7280',
+    };
+    for (const task of sim.caManager.tasks) {
+      const sp = plan.strongpoints.find((s) => s.id === task.strongpointId);
+      if (!sp) continue;
+      const from = worldToScreen(sp.x, sp.y, 0, camera, vw, vh);
+      const to = worldToScreen(task.targetPos.x, task.targetPos.y, 0, camera, vw, vh);
+      ctx.strokeStyle = phaseColor[task.phase] ?? '#fff';
+      ctx.lineWidth = Math.max(1.6, 2.6 * z);
+      ctx.beginPath();
+      ctx.moveTo(from.x, from.y);
+      ctx.lineTo(to.x, to.y);
+      ctx.stroke();
+      const ang = Math.atan2(to.y - from.y, to.x - from.x);
+      ctx.beginPath();
+      ctx.moveTo(to.x, to.y);
+      ctx.lineTo(to.x - 9 * z * Math.cos(ang - 0.4), to.y - 9 * z * Math.sin(ang - 0.4));
+      ctx.lineTo(to.x - 9 * z * Math.cos(ang + 0.4), to.y - 9 * z * Math.sin(ang + 0.4));
+      ctx.closePath();
+      ctx.fillStyle = phaseColor[task.phase] ?? '#fff';
+      ctx.fill();
+    }
+
     ctx.restore();
   }
 

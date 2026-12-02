@@ -489,6 +489,92 @@ export function ArmySetupScreen({
               </div>
             </div>
           </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-3 mt-3">
+            <div className="min-w-[200px]">
+              <div className="flex items-center justify-between gap-2 text-[10px] uppercase tracking-[0.12em] text-[#f0c76e] mb-1">
+                <label htmlFor="enemy-defense-depth-slider">OPFOR Defense Depth</label>
+                <span
+                  data-testid="enemy-defense-depth-readout"
+                  className="font-mono-num text-[11px] font-semibold text-[#e7e5dd] normal-case tracking-normal"
+                >
+                  {setup.enemyDefenseDepth ?? 2} tier{(setup.enemyDefenseDepth ?? 2) > 1 ? 's' : ''}
+                </span>
+              </div>
+              <input
+                id="enemy-defense-depth-slider"
+                data-testid="enemy-defense-depth-slider"
+                type="range"
+                min={1}
+                max={3}
+                step={1}
+                value={setup.enemyDefenseDepth ?? 2}
+                onChange={(e) =>
+                  onChangeSetup({
+                    ...setup,
+                    enemyDefenseDepth: Number(e.target.value) as 1 | 2 | 3,
+                  })
+                }
+                className="w-full accent-[#e8a84c] cursor-pointer h-2 bg-[#232924]"
+              />
+            </div>
+            <div className="min-w-[200px]">
+              <div className="flex items-center justify-between gap-2 text-[10px] uppercase tracking-[0.12em] text-[#f0c76e] mb-1">
+                <label htmlFor="enemy-ca-aggression-slider">OPFOR CA Aggression</label>
+                <span
+                  data-testid="enemy-ca-aggression-readout"
+                  className="font-mono-num text-[11px] font-semibold text-[#e7e5dd] normal-case tracking-normal"
+                >
+                  {Math.round((setup.enemyCaAggression ?? 0.5) * 100)}%
+                </span>
+              </div>
+              <input
+                id="enemy-ca-aggression-slider"
+                data-testid="enemy-ca-aggression-slider"
+                type="range"
+                min={0}
+                max={100}
+                step={10}
+                value={Math.round((setup.enemyCaAggression ?? 0.5) * 100)}
+                onChange={(e) =>
+                  onChangeSetup({
+                    ...setup,
+                    enemyCaAggression: Number(e.target.value) / 100,
+                  })
+                }
+                className="w-full accent-[#e8a84c] cursor-pointer h-2 bg-[#232924]"
+              />
+            </div>
+            <div className="min-w-[200px]">
+              <div className="flex items-center justify-between gap-2 text-[10px] uppercase tracking-[0.12em] text-[#f0c76e] mb-1">
+                <label htmlFor="enemy-garrison-ratio-slider">OPFOR Garrison Ratio</label>
+                <span
+                  data-testid="enemy-garrison-ratio-readout"
+                  className="font-mono-num text-[11px] font-semibold text-[#e7e5dd] normal-case tracking-normal"
+                >
+                  {(setup.enemyGarrisonRatio ?? -1) < 0
+                    ? 'Doctrine'
+                    : `${Math.round((setup.enemyGarrisonRatio ?? 0) * 100)}%`}
+                </span>
+              </div>
+              <input
+                id="enemy-garrison-ratio-slider"
+                data-testid="enemy-garrison-ratio-slider"
+                type="range"
+                min={-1}
+                max={90}
+                step={5}
+                value={Math.round((setup.enemyGarrisonRatio ?? -1) * 100)}
+                onChange={(e) =>
+                  onChangeSetup({
+                    ...setup,
+                    enemyGarrisonRatio: Number(e.target.value) / 100,
+                  })
+                }
+                className="w-full accent-[#e8a84c] cursor-pointer h-2 bg-[#232924]"
+              />
+            </div>
+          </div>
         </div>
       </div>
 
