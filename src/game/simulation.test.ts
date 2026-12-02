@@ -1526,8 +1526,8 @@ test('Universal Force Fire lets selected units fire on ground/fuel tanks, suppre
 // TURN 8 ARCHITECTURAL VARIETY & TACTICAL TERRAIN FUNNEL TESTS
 // =========================================================================
 
-test('27 distinct building archetypes span 6 categories and progress through 4 damage stages degrading cover & disabling traits', () => {
-  assert.equal(ALL_BUILDING_STYLES.length, 27, 'Must define all 27 architectural building styles');
+test('39 distinct building archetypes span 6 categories and progress through 4 damage stages degrading cover & disabling traits', () => {
+  assert.equal(ALL_BUILDING_STYLES.length, 39, 'Must define all 39 architectural building styles');
   assert.equal(BUILDING_CATEGORIES.length, 6, 'Must define all 6 building categories');
 
   for (const style of ALL_BUILDING_STYLES) {
