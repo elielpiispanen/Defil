@@ -21,6 +21,7 @@ import {
 } from './factions';
 import { FOG_GRID_H, FOG_GRID_W, isUnitSpottedByFog } from './fog';
 import { hasLineOfSight } from './los';
+import { computeAtlasLayout } from './buildingAtlas';
 import { Navigation } from './navigation';
 import {
   DEPLOY_DIAG_THRESHOLD,
@@ -1525,6 +1526,33 @@ test('Universal Force Fire lets selected units fire on ground/fuel tanks, suppre
 // =========================================================================
 // TURN 8 ARCHITECTURAL VARIETY & TACTICAL TERRAIN FUNNEL TESTS
 // =========================================================================
+
+test('Building atlas layout covers every archetype with deterministic non-overlapping cells', () => {
+  const layout = computeAtlasLayout([...ALL_BUILDING_STYLES]);
+  assert.equal(layout.entries.length, ALL_BUILDING_STYLES.length, 'one cell per archetype');
+  assert.ok(layout.cellW > 0 && layout.cellH > 0, 'cells must be positive-sized');
+  assert.ok(layout.width === layout.columns * layout.cellW, 'sheet width must match grid');
+  assert.ok(layout.height >= layout.cellH, 'sheet must fit at least one row');
+
+  const seen = new Set<string>();
+  for (const entry of layout.entries) {
+    assert.ok(!seen.has(entry.style), `duplicate atlas cell for ${entry.style}`);
+    seen.add(entry.style);
+    assert.ok(entry.x >= 0 && entry.y >= 0, `${entry.style} cell must be inside the sheet`);
+    assert.ok(entry.x + entry.w <= layout.width, `${entry.style} cell must not overflow right edge`);
+    assert.ok(entry.y + entry.h <= layout.height, `${entry.style} cell must not overflow bottom edge`);
+    assert.ok(BUILDING_SPECS[entry.style].label === entry.label, 'manifest label must match the spec');
+  }
+
+  const again = computeAtlasLayout([...ALL_BUILDING_STYLES]);
+  assert.deepEqual(again.entries, layout.entries, 'atlas layout must be deterministic');
+
+  const single = computeAtlasLayout(['watchtower']);
+  assert.equal(single.entries.length, 1);
+  assert.equal(single.entries[0].x, 0);
+  assert.equal(single.entries[0].y, 0);
+  assert.ok(single.width === single.cellW && single.height === single.cellH);
+});
 
 test('39 distinct building archetypes span 6 categories and progress through 4 damage stages degrading cover & disabling traits', () => {
   assert.equal(ALL_BUILDING_STYLES.length, 39, 'Must define all 39 architectural building styles');
