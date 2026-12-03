@@ -3,7 +3,7 @@ import { worldToScreen, type CameraState } from './iso';
 import type { DefiladeSim } from './simulation';
 import type { BuildingDamageStage, CoverObject } from './types';
 
-function drawIsoPrism(
+export function drawIsoPrism(
   ctx: CanvasRenderingContext2D,
   x: number,
   y: number,
@@ -67,7 +67,7 @@ function drawIsoPrism(
   return { b1, b2, b3, b4, hPx };
 }
 
-function drawPitchedRoof(
+export function drawPitchedRoof(
   ctx: CanvasRenderingContext2D,
   x: number,
   y: number,
@@ -131,7 +131,7 @@ function drawPitchedRoof(
   ctx.stroke();
 }
 
-function drawWallWindows(
+export function drawWallWindows(
   ctx: CanvasRenderingContext2D,
   a: { x: number; y: number },
   b: { x: number; y: number },
@@ -160,7 +160,7 @@ function drawWallWindows(
   }
 }
 
-function drawCylinderTower(
+export function drawCylinderTower(
   ctx: CanvasRenderingContext2D,
   cx: number,
   cy: number,
