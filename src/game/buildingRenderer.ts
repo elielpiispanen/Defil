@@ -154,8 +154,18 @@ export function drawWallWindows(
       const wy = a.y + (b.y - a.y) * uFrac - wallHPx * vFrac;
       const ww = Math.max(2, 4.4 * z);
       const wh = Math.max(2.2, 5.2 * z);
+      const wlen = Math.hypot(b.x - a.x, b.y - a.y) || 1;
+      const hw = ww * 0.5;
+      const ux = ((b.x - a.x) / wlen) * hw;
+      const uy = ((b.y - a.y) / wlen) * hw;
       ctx.fillStyle = flash && r === 0 && col === Math.floor(cols / 2) ? '#fde047' : tint;
-      ctx.fillRect(wx - ww * 0.5, wy - wh * 0.5, ww, wh);
+      ctx.beginPath();
+      ctx.moveTo(wx - ux, wy - uy - wh * 0.5);
+      ctx.lineTo(wx + ux, wy + uy - wh * 0.5);
+      ctx.lineTo(wx + ux, wy + uy + wh * 0.5);
+      ctx.lineTo(wx - ux, wy - uy + wh * 0.5);
+      ctx.closePath();
+      ctx.fill();
     }
   }
 }

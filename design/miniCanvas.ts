@@ -327,6 +327,29 @@ export function encodePng(surface: { width: number; height: number; data: Uint8C
   return out;
 }
 
+/** Box-filter 2x downsample for anti-aliased output. */
+export function downsample2x(s: { width: number; height: number; data: Uint8ClampedArray }): {
+  width: number;
+  height: number;
+  data: Uint8ClampedArray;
+} {
+  const w = Math.floor(s.width / 2);
+  const h = Math.floor(s.height / 2);
+  const out = new Uint8ClampedArray(w * h * 4);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      for (let c = 0; c < 4; c++) {
+        const i = (y * 2 * s.width + x * 2) * 4 + c;
+        const j = i + 4;
+        const k = i + s.width * 4;
+        const l = k + 4;
+        out[(y * w + x) * 4 + c] = (s.data[i] + s.data[j] + s.data[k] + s.data[l]) / 4;
+      }
+    }
+  }
+  return { width: w, height: h, data: out };
+}
+
 /** Composite a cell surface onto a sheet surface at the given pixel offset. */
 export function blit(
   sheet: { width: number; height: number; data: Uint8ClampedArray },
