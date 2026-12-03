@@ -1,12 +1,13 @@
 import type {
   AerialDrone,
+  DeploymentZone,
   IlluminationFlare,
   LightingMode,
   Team,
   Unit,
   WeatherMode,
 } from './types';
-import { DEPLOY_DIAG_THRESHOLD, WORLD_H, WORLD_W } from './maps';
+import { isPointInDeploymentZone, WORLD_H, WORLD_W } from './maps';
 
 export const FOG_GRID_W = 96;
 export const FOG_GRID_H = 96;
@@ -86,21 +87,22 @@ export class FogOfWar {
     flares: IlluminationFlare[],
     lighting: LightingMode,
     revealDeploymentZone = false,
-    weather: WeatherMode = 'clear'
+    weather: WeatherMode = 'clear',
+    playerDeployZone?: DeploymentZone
   ) {
     // Demote previously visible cells to explored memory
     for (let i = 0; i < this.cells.length; i++) {
       if (this.cells[i] === 2) this.cells[i] = 1;
     }
 
-    // Reveal Friendly SW Deployment Zone during deployment phase
-    if (revealDeploymentZone) {
+    // Reveal Friendly Deployment Zone during deployment phase
+    if (revealDeploymentZone && playerDeployZone) {
       for (let gy = 0; gy < FOG_GRID_H; gy++) {
         const cy = (gy + 0.5) * FOG_CELL_H;
         const row = gy * FOG_GRID_W;
         for (let gx = 0; gx < FOG_GRID_W; gx++) {
           const cx = (gx + 0.5) * FOG_CELL_W;
-          if (cy - cx >= DEPLOY_DIAG_THRESHOLD - 60) {
+          if (isPointInDeploymentZone(cx, cy, playerDeployZone, 60)) {
             this.cells[row + gx] = 2;
           }
         }

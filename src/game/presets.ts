@@ -27,13 +27,48 @@ export function normalizeSandboxSetup(raw: Partial<SandboxSetup>): SandboxSetup 
   const defaults = createDefaultCharges();
   const rawReserve = typeof raw.enemyReserveRatio === 'number' ? raw.enemyReserveRatio : 0.35;
   const enemyReserveRatio = Math.max(0, Math.min(0.6, Math.round(rawReserve * 20) / 20));
+  const rawDepth = typeof raw.enemyDefenseDepth === 'number' ? Math.round(raw.enemyDefenseDepth) : 2;
+  const enemyDefenseDepth = Math.max(1, Math.min(3, rawDepth)) as 1 | 2 | 3;
+  const rawCa = typeof raw.enemyCaAggression === 'number' ? raw.enemyCaAggression : 0.5;
+  const enemyCaAggression = Math.max(0, Math.min(1, Math.round(rawCa * 20) / 20));
+  const rawGarr = typeof raw.enemyGarrisonRatio === 'number' ? raw.enemyGarrisonRatio : -1;
+  const enemyGarrisonRatio =
+    rawGarr < 0 ? -1 : Math.max(0, Math.min(0.9, Math.round(rawGarr * 20) / 20));
+  const validLayouts = new Set([
+    'west_east',
+    'east_west',
+    'south_north',
+    'north_south',
+    'sw_ne',
+    'custom',
+  ]);
+  const spawnLayout =
+    raw.spawnLayout && validLayouts.has(raw.spawnLayout) ? raw.spawnLayout : 'west_east';
+  const customPlayerHq =
+    raw.customPlayerHq &&
+    typeof raw.customPlayerHq.x === 'number' &&
+    typeof raw.customPlayerHq.y === 'number'
+      ? { x: raw.customPlayerHq.x, y: raw.customPlayerHq.y }
+      : undefined;
+  const customEnemyHq =
+    raw.customEnemyHq &&
+    typeof raw.customEnemyHq.x === 'number' &&
+    typeof raw.customEnemyHq.y === 'number'
+      ? { x: raw.customEnemyHq.x, y: raw.customEnemyHq.y }
+      : undefined;
   return {
-    mapId: raw.mapId ?? 'eastern_trenches',
+    mapId: 'donbas_salient',
+    spawnLayout,
+    customPlayerHq,
+    customEnemyHq,
     lighting: raw.lighting ?? 'day',
     weather: raw.weather ?? 'clear',
     enemyDoctrine: raw.enemyDoctrine ?? 'balanced',
     enemyPosture: raw.enemyPosture ?? 'adaptive',
     enemyReserveRatio,
+    enemyDefenseDepth,
+    enemyCaAggression,
+    enemyGarrisonRatio,
     playerFaction: raw.playerFaction ?? 'west',
     enemyFaction: raw.enemyFaction ?? 'east',
     playerArmy: normalizeArmyCounts(raw.playerArmy),

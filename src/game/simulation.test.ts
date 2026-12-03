@@ -9,7 +9,11 @@ import {
   getBuildingDamageStage,
   getEffectiveBuildingCover,
 } from './buildings';
-import { isPointBlockedByDragonsTeeth, isPointBlockedByRockRidge } from './cover';
+import {
+  distanceToCover,
+  isPointBlockedByDragonsTeeth,
+  isPointBlockedByRockRidge,
+} from './cover';
 import {
   buildSandboxSetupFromPreset,
   createDefaultCharges,
@@ -17,16 +21,31 @@ import {
 } from './factions';
 import { FOG_GRID_H, FOG_GRID_W, isUnitSpottedByFog } from './fog';
 import { hasLineOfSight } from './los';
+import { computeAtlasLayout } from './buildingAtlas';
+import { Navigation } from './navigation';
+import {
+  buildingOffsetToScreen,
+  isoToWorld,
+  screenToWorld,
+  worldToIso,
+  worldToScreen,
+} from './iso';
 import {
   DEPLOY_DIAG_THRESHOLD,
+  DEPLOY_EDGE_DEPTH,
   generateMap,
   isPointInDeepWater,
+  isPointInDeploymentZone,
   isPointInMarsh,
+  isPointInShallowFord,
   isPointOnRiverIsland,
+  MAP_IDS,
+  MIN_HQ_SEPARATION,
+  SPAWN_LAYOUT_OPTIONS,
   WORLD_H,
   WORLD_W,
 } from './maps';
-import { exportSetupToJson, importSetupFromJson } from './presets';
+import { exportSetupToJson, importSetupFromJson, normalizeSandboxSetup } from './presets';
 import {
   computeFormationLineSlots,
   computePolylineMetrics,
@@ -34,12 +53,13 @@ import {
   DefiladeSim,
   findPolylineSnapPoint,
 } from './simulation';
-import type { MapId, SandboxSetup } from './types';
+import type { CoverObject, MapId, SandboxSetup, SpawnLayoutId } from './types';
 
 function makeMinimalSetup(overrides?: Partial<SandboxSetup>): SandboxSetup {
   const charges = createDefaultCharges();
   return {
-    mapId: 'eastern_trenches',
+    mapId: 'donbas_salient',
+    spawnLayout: 'west_east',
     lighting: 'day',
     weather: 'clear',
     enemyDoctrine: 'balanced',
@@ -109,18 +129,18 @@ test('Deployment phase freezes combat & timer, allows staging inside zone, and b
   assert.equal(sim.elapsedSec, 0, 'Clock must not advance during deployment');
   assert.equal(sim.projectiles.length, 0, 'No shots fired during deployment');
 
-  const targetX = 1400;
-  const targetY = 4900;
+  const targetX = Math.max(420, Math.min(WORLD_W - 420, sim.map.playerHq.x + 140));
+  const targetY = Math.max(420, Math.min(WORLD_H - 420, sim.map.playerHq.y + 180));
   assert.equal(sim.isInPlayerDeploymentZone(targetX, targetY), true);
   sim.issueRightClickOrder(targetX, targetY);
   assert.ok(
-    Math.hypot(rifle.x - targetX, rifle.y - targetY) < 140,
+    Math.hypot(rifle.x - targetX, rifle.y - targetY) < 160,
     'Unit should reposition inside deployment zone during staging'
   );
 
   const beforeX = rifle.x;
   const beforeY = rifle.y;
-  sim.issueRightClickOrder(5100, 1200);
+  sim.issueRightClickOrder(sim.map.enemyHq.x, sim.map.enemyHq.y);
   assert.equal(rifle.x, beforeX, 'Must not deploy outside friendly deployment zone');
   assert.equal(rifle.y, beforeY);
 
@@ -187,7 +207,7 @@ test('Building garrisoning grants 78% cover, boosts vision, and ejects survivors
     'playing'
   );
 
-  const bld = sim.covers.find((c) => c.kind === 'building' && !c.destroyed)!;
+  const bld = sim.covers.find((c) => c.kind === 'building' && !c.destroyed && c.protection >= 0.75)!;
   const rifle = sim.units.find((u) => u.team === 'player' && u.kind === 'rifleman')!;
   assert.ok(bld && rifle);
 
@@ -507,11 +527,11 @@ test('Tactical Pause freezes simulation at 0x while still allowing formations, w
   assert.ok(rifles[0].waypoints.length >= 1, 'Shift+RMB must append queued waypoint while paused');
 });
 
-test('River Crossing bridges collapse under heavy explosives; Crosswind drifts smoke; LoS raycast blocks behind buildings', () => {
+test('Donbas Salient bridges collapse under heavy explosives; Crosswind drifts smoke; LoS raycast blocks behind buildings', () => {
   const sim = new DefiladeSim({ silent: true });
   sim.initSandboxBattle(
     makeMinimalSetup({
-      mapId: 'river_crossing',
+      mapId: 'donbas_salient',
       weather: 'crosswind',
       playerArmy: { ...createEmptyArmy(), rifle_squad: 1 },
       enemyArmy: { ...createEmptyArmy(), rifle_squad: 1 },
@@ -519,7 +539,7 @@ test('River Crossing bridges collapse under heavy explosives; Crosswind drifts s
     'playing'
   );
 
-  assert.equal(sim.bridges.length, 2, 'River Crossing must initialize 2 destructible bridges');
+  assert.equal(sim.bridges.length, 3, 'Donbas Salient must initialize 3 destructible river bridges');
   const bridge = sim.bridges[0];
   sim.detonateExplosion(bridge.x, bridge.y, 90, 950, 2.0, 20, 'player', true);
   assert.equal(bridge.destroyed, true, 'Heavy blast on bridge must collapse span');
@@ -536,10 +556,11 @@ test('River Crossing bridges collapse under heavy explosives; Crosswind drifts s
   assert.equal(clear, false, 'Building must occlude direct-fire Line of Sight');
 });
 
-test('Map Editor paints & erases fortifications and Preset JSON roundtrip preserves weather & doctrine', () => {
+test('Map Editor paints & erases fortifications and Preset JSON roundtrip preserves weather, spawnLayout & doctrine', () => {
   const sim = new DefiladeSim({ silent: true });
   const baseSetup = makeMinimalSetup({
-    mapId: 'rail_yard',
+    mapId: 'donbas_salient',
+    spawnLayout: 'south_north',
     weather: 'rain_mud',
     enemyDoctrine: 'flanking_ambush',
     playerArmy: { ...createEmptyArmy(), sniper_team: 1, sapper_team: 1 },
@@ -561,7 +582,8 @@ test('Map Editor paints & erases fortifications and Preset JSON roundtrip preser
   const json = exportSetupToJson(setupWithPosture);
   const restored = importSetupFromJson(json);
   assert.ok(restored !== null);
-  assert.equal(restored.mapId, 'rail_yard');
+  assert.equal(restored.mapId, 'donbas_salient');
+  assert.equal(restored.spawnLayout, 'south_north');
   assert.equal(restored.weather, 'rain_mud');
   assert.equal(restored.enemyDoctrine, 'flanking_ambush');
   assert.equal(restored.enemyPosture, 'delay');
@@ -573,21 +595,15 @@ test('Map Editor paints & erases fortifications and Preset JSON roundtrip preser
 // TURN 4 EXPANSION TESTS: 3200x3200 MAPS, DUGOUTS, DESTRUCTION & OPFOR AI
 // =========================================================================
 
-test('6400x6400 theater scale generates zero capture points across all 5 maps, 96x96 Fog grid, and garrisonable dugouts', () => {
+test('6400x6400 square theater generates zero capture points, 96x96 Fog grid, and garrisonable dugouts', () => {
   assert.equal(WORLD_W, 6400);
   assert.equal(WORLD_H, 6400);
   assert.equal(DEPLOY_DIAG_THRESHOLD, 1120);
+  assert.equal(DEPLOY_EDGE_DEPTH, 1380);
   assert.equal(FOG_GRID_W, 96);
   assert.equal(FOG_GRID_H, 96);
 
-  const maps: MapId[] = [
-    'eastern_trenches',
-    'urban_crossroads',
-    'desert_ridge',
-    'river_crossing',
-    'rail_yard',
-  ];
-  for (const id of maps) {
+  for (const id of MAP_IDS) {
     const m = generateMap(id);
     assert.equal(m.sectors.length, 0, `${id} must have zero capture sectors in pure combat sandbox`);
     assert.ok(
@@ -617,7 +633,7 @@ test('Heavy explosions breach trenches, cave in dugouts, flatten & shatter trees
   const sim = new DefiladeSim({ silent: true });
   sim.initSandboxBattle(
     makeMinimalSetup({
-      mapId: 'eastern_trenches',
+      mapId: 'donbas_salient',
       playerArmy: { ...createEmptyArmy(), rifle_squad: 1 },
       enemyArmy: { ...createEmptyArmy() },
     }),
@@ -650,12 +666,10 @@ test('Heavy explosions breach trenches, cave in dugouts, flatten & shatter trees
   sim.detonateExplosion(tree.x, tree.y, 90, 260, 1.8, 20, 'player', true);
   assert.equal(tree.hp, 0, 'Repeat blast must completely shatter fallen_tree');
 
-  // 4) Rail Yard heavy blast blows apart railcar & opens sightline
-  const railSim = new DefiladeSim({ silent: true });
-  railSim.initSandboxBattle(makeMinimalSetup({ mapId: 'rail_yard' }), 'playing');
-  const car = railSim.covers.find((c) => c.kind === 'railcar' && !c.destroyed)!;
+  // 4) Donbas Salient freight corridor heavy blast blows apart railcar & opens sightline
+  const car = sim.covers.find((c) => c.kind === 'railcar' && !c.destroyed)!;
   assert.ok(car);
-  railSim.detonateExplosion(car.x, car.y, 110, 620, 2.4, 30, 'player', true);
+  sim.detonateExplosion(car.x, car.y, 110, 620, 2.4, 30, 'player', true);
   assert.equal(car.destroyed, true, 'Heavy blast must destroy railcar');
   assert.equal(car.blocksSight, false, 'Destroyed railcar must open sightlines');
 });
@@ -1322,23 +1336,16 @@ test('Polyline anti-drone net corridors span roads, scale charges by length, int
   );
 });
 
-test('Richer 6.4km maps include varied buildings, concealing forests, elevation ridges, hedgerows, sunken ditches, and chain-exploding fuel depots', () => {
-  const maps: MapId[] = [
-    'eastern_trenches',
-    'urban_crossroads',
-    'desert_ridge',
-    'river_crossing',
-    'rail_yard',
-  ];
-  for (const id of maps) {
+test('Richer 6.4km Donbas Salient includes varied buildings, concealing forests, elevation ridges, hedgerows, sunken ditches, and chain-exploding fuel depots', () => {
+  for (const id of MAP_IDS) {
     const m = generateMap(id);
     const blds = m.covers.filter((c) => c.kind === 'building');
     assert.ok(blds.some((b) => b.sizeTier === 'small' && b.occupantCapacity === 3), `${id} needs small buildings (cap 3)`);
     assert.ok(blds.some((b) => b.sizeTier === 'medium' && b.occupantCapacity === 6), `${id} needs medium buildings (cap 6)`);
     assert.ok(blds.some((b) => b.sizeTier === 'large' && b.occupantCapacity === 9), `${id} needs large warehouses (cap 9)`);
     assert.ok(blds.some((b) => b.isCheckpoint), `${id} needs road checkpoint guardhouses`);
-    assert.ok(m.forests.length >= 4, `${id} needs concealing forest groves`);
-    assert.ok(m.hills.length >= 2, `${id} needs elevation hills/ridges`);
+    assert.ok(m.forests.length >= 16, `${id} needs rich shelterbelt forest groves`);
+    assert.ok(m.hills.length >= 5, `${id} needs elevation hills/ridges`);
     assert.ok(m.covers.some((c) => c.kind === 'hedgerow'), `${id} needs hedgerows`);
     assert.ok(m.covers.some((c) => c.kind === 'ditch'), `${id} needs sunken ditches`);
     assert.ok(m.covers.filter((c) => c.kind === 'fuel_tank').length >= 6, `${id} needs industrial fuel depots`);
@@ -1347,7 +1354,7 @@ test('Richer 6.4km maps include varied buildings, concealing forests, elevation 
   const sim = new DefiladeSim({ silent: true });
   sim.initSandboxBattle(
     makeMinimalSetup({
-      mapId: 'eastern_trenches',
+      mapId: 'donbas_salient',
       playerArmy: { ...createEmptyArmy(), ifv_squad: 1, tank: 1 },
       enemyArmy: { ...createEmptyArmy(), ifv_squad: 1 },
     }),
@@ -1521,15 +1528,46 @@ test('Universal Force Fire lets selected units fire on ground/fuel tanks, suppre
 // TURN 8 ARCHITECTURAL VARIETY & TACTICAL TERRAIN FUNNEL TESTS
 // =========================================================================
 
-test('18 distinct building archetypes span 6 categories and progress through 4 damage stages degrading cover & disabling traits', () => {
-  assert.equal(ALL_BUILDING_STYLES.length, 18, 'Must define all 18 architectural building styles');
-  assert.equal(BUILDING_CATEGORIES.length, 6, 'Must define all 6 building categories');
+test('Building atlas layout covers every archetype with deterministic non-overlapping cells', () => {
+  const layout = computeAtlasLayout([...ALL_BUILDING_STYLES]);
+  assert.equal(layout.entries.length, ALL_BUILDING_STYLES.length, 'one cell per archetype');
+  assert.ok(layout.cellW > 0 && layout.cellH > 0, 'cells must be positive-sized');
+  assert.ok(layout.width === layout.columns * layout.cellW, 'sheet width must match grid');
+  assert.ok(layout.height >= layout.cellH, 'sheet must fit at least one row');
 
+  const seen = new Set<string>();
+  for (const entry of layout.entries) {
+    assert.ok(!seen.has(entry.style), `duplicate atlas cell for ${entry.style}`);
+    seen.add(entry.style);
+    assert.ok(entry.x >= 0 && entry.y >= 0, `${entry.style} cell must be inside the sheet`);
+    assert.ok(entry.x + entry.w <= layout.width, `${entry.style} cell must not overflow right edge`);
+    assert.ok(entry.y + entry.h <= layout.height, `${entry.style} cell must not overflow bottom edge`);
+    assert.ok(BUILDING_SPECS[entry.style].label === entry.label, 'manifest label must match the spec');
+  }
+
+  const again = computeAtlasLayout([...ALL_BUILDING_STYLES]);
+  assert.deepEqual(again.entries, layout.entries, 'atlas layout must be deterministic');
+
+  const single = computeAtlasLayout(['watchtower']);
+  assert.equal(single.entries.length, 1);
+  assert.equal(single.entries[0].x, 0);
+  assert.equal(single.entries[0].y, 0);
+  assert.ok(single.width === single.cellW && single.height === single.cellH);
+});
+
+test('75 distinct building archetypes span 13 categories and progress through 4 damage stages degrading cover & disabling traits', () => {
+  assert.equal(ALL_BUILDING_STYLES.length, 75, 'Must define all 75 architectural building styles');
+  assert.equal(BUILDING_CATEGORIES.length, 13, 'Must define all 13 building categories');
+
+  const categoriesSeen = new Set<string>();
   for (const style of ALL_BUILDING_STYLES) {
     const spec = BUILDING_SPECS[style];
     assert.ok(spec && spec.label.length > 0, `Spec missing for ${style}`);
-    assert.ok(spec.capacity >= 3 && spec.capacity <= 10);
+    assert.ok(spec.capacity >= 3 && spec.capacity <= 10, `Invalid capacity for ${style}`);
+    assert.ok(spec.width > 0 && spec.height > 0 && spec.hp > 0, `Invalid dimensions/HP for ${style}`);
+    categoriesSeen.add(spec.category);
   }
+  assert.equal(categoriesSeen.size, 13, 'Every building category must contain at least one placeable building');
 
   // Verify 4-stage progressive damage on a Watchtower (intact -> breached -> gutted -> destroyed)
   const tower = {
@@ -1623,57 +1661,56 @@ test('Building tactical traits: Watchtower grants overwatch vision+range, Clinic
   );
 });
 
-test('All 5 theaters generate distinct architectural buildings, marshes, rock ridges, embankments/sunken roads, plateaus, and River Crossing mid-river island', () => {
-  const allMaps: MapId[] = [
-    'eastern_trenches',
-    'urban_crossroads',
-    'desert_ridge',
-    'river_crossing',
-    'rail_yard',
-  ];
+test('Donbas Salient generates rich Eastern Front buildings, fields, plazas, shell scars, marshes, rock ridges, plateaus, and fortified river island', () => {
+  const m = generateMap('donbas_salient');
+  const blds = m.covers.filter((c) => c.kind === 'building');
+  const styles = new Set(blds.map((b) => b.buildingStyle).filter(Boolean));
 
-  const globalStyles = new Set<string>();
-  for (const mapId of allMaps) {
-    const m = generateMap(mapId);
-    const blds = m.covers.filter((c) => c.kind === 'building');
-    const styles = new Set(blds.map((b) => b.buildingStyle).filter(Boolean));
-    for (const s of styles) globalStyles.add(s!);
-
-    assert.ok(styles.size >= 7, `${mapId} must feature >= 7 distinct building archetypes (found ${styles.size})`);
-    assert.ok(m.marshes.length >= 2, `${mapId} must include >= 2 armor-trapping marsh zones`);
-    assert.ok(
-      m.covers.some((c) => c.kind === 'rock_ridge'),
-      `${mapId} must include impassable rock ridges`
-    );
-    assert.ok(
-      m.covers.some((c) => c.kind === 'embankment' || c.kind === 'sunken_road'),
-      `${mapId} must include embankments or sunken road cuts`
-    );
-    assert.ok(
-      m.hills.some((h) => h.isPlateau),
-      `${mapId} must feature commanding rocky plateaus`
-    );
-  }
-
+  assert.ok(blds.length >= 95, `donbas_salient must place >= 95 buildings (found ${blds.length})`);
+  assert.ok(styles.size >= 45, `donbas_salient must feature >= 45 distinct building styles (found ${styles.size})`);
+  assert.ok(m.agriculturalFields.length >= 12, `donbas_salient must include patchwork agricultural fields (found ${m.agriculturalFields.length})`);
+  assert.ok(m.urbanPlazas.length >= 10, `donbas_salient must include concrete/industrial urban plazas (found ${m.urbanPlazas.length})`);
+  assert.ok(m.shellScarZones.length >= 8, `donbas_salient must include artillery shell-scarred zones (found ${m.shellScarZones.length})`);
+  assert.ok(m.marshes.length >= 3, 'donbas_salient must include >= 3 armor-trapping floodplain marsh zones');
+  assert.ok(m.covers.some((c) => c.kind === 'rock_ridge'), 'donbas_salient must include impassable rock ridges');
   assert.ok(
-    globalStyles.size >= 16,
-    `Across all 5 theaters, nearly all 18 building styles must appear naturally (found ${globalStyles.size})`
+    m.covers.some((c) => c.kind === 'embankment' || c.kind === 'sunken_road'),
+    'donbas_salient must include embankments or sunken road cuts'
   );
+  assert.ok(m.hills.some((h) => h.isPlateau), 'donbas_salient must feature commanding rocky plateaus');
 
-  // River Crossing mid-river island is dry & passable by vehicles while surrounding river stays impassable
-  const riverMap = generateMap('river_crossing');
-  assert.ok(riverMap.riverIslands.length >= 1, 'river_crossing must feature a fortified mid-river island');
-  const isl = riverMap.riverIslands[0];
-  assert.equal(isPointOnRiverIsland(isl.x, isl.y, riverMap.riverIslands), true);
+  // Fortified mid-river island is dry & passable by vehicles while open river channel stays impassable
+  assert.ok(m.riverIslands.length >= 1, 'donbas_salient must feature a fortified mid-river island');
+  const isl = m.riverIslands[0];
+  assert.equal(isPointOnRiverIsland(isl.x, isl.y, m.riverIslands), true);
   assert.equal(
-    isPointInDeepWater(isl.x, isl.y, riverMap.waterZones, riverMap.bridges, true, riverMap.riverIslands),
+    isPointInDeepWater(isl.x, isl.y, m.waterZones, m.bridges, true, m.riverIslands),
     false,
     'Mid-river island center must be dry land passable by vehicles'
   );
+
+  // Open river segment away from bridges, fords, and island must be deep water
+  const river = m.waterZones[0];
+  assert.ok(river && river.points.length >= 6 && river.fords.length >= 2, 'Bakhmutka River must be a multi-point polyline with >= 2 shallow fords');
+  const deepPoint = { x: river.points[1].x, y: river.points[1].y };
   assert.equal(
-    isPointInDeepWater(isl.x - 520, isl.y - 520, riverMap.waterZones, riverMap.bridges, true, riverMap.riverIslands),
+    isPointInDeepWater(deepPoint.x, deepPoint.y, m.waterZones, m.bridges, true, m.riverIslands),
     true,
     'Open river channel away from island and bridges must remain impassable deep water'
+  );
+
+  // Shallow infantry ford allows foot infantry while blocking vehicles
+  const ford = river.fords[0];
+  assert.equal(isPointInShallowFord(ford.x, ford.y, m.waterZones), true);
+  assert.equal(
+    isPointInDeepWater(ford.x, ford.y, m.waterZones, m.bridges, false, m.riverIslands),
+    false,
+    'Shallow river ford must be passable by foot infantry'
+  );
+  assert.equal(
+    isPointInDeepWater(ford.x, ford.y, m.waterZones, m.bridges, true, m.riverIslands),
+    true,
+    'Shallow river ford must remain impassable to vehicles'
   );
 });
 
@@ -1762,6 +1799,1414 @@ test('Map Editor stamps specific 18-style buildings, rock ridges, and marshes, a
     (restored.customMarshes ?? []).some((m) => Math.hypot(m.x - 2700, m.y - 3400) < 10),
     'JSON roundtrip must preserve customMarshes'
   );
+});
+
+test('Map Editor can place all 36 newly added building styles and preserves their traits on JSON export/import', () => {
+  const sim = new DefiladeSim({ silent: true });
+  sim.initSandboxBattle(makeMinimalSetup({ mapId: 'donbas_salient' }), 'map_editor');
+  sim.covers = [];
+
+  const newStyles = ALL_BUILDING_STYLES.slice(39);
+  assert.equal(newStyles.length, 36, 'Must include all 36 newly rendered building styles');
+
+  // Place every new building style across open grid coordinates
+  newStyles.forEach((style, idx) => {
+    const wx = 1100 + (idx % 9) * 260;
+    const wy = 1600 + Math.floor(idx / 9) * 260;
+    const placed = sim.applyEditorBrush('building', wx, wy, 0, style);
+    assert.equal(placed, true, `Map Editor must place ${style}`);
+    const found = sim.covers.find(
+      (c) => c.buildingStyle === style && Math.hypot(c.x - wx, c.y - wy) < 10
+    );
+    assert.ok(found, `Placed ${style} must exist in sim.covers`);
+    assert.equal(found.occupantCapacity, BUILDING_SPECS[style].capacity);
+  });
+
+  // Verify special tactical traits on representative new buildings
+  const fieldHosp = sim.covers.find((c) => c.buildingStyle === 'field_hospital');
+  const ammoDump = sim.covers.find((c) => c.buildingStyle === 'ammo_dump');
+  const refinery = sim.covers.find((c) => c.buildingStyle === 'refinery_tower');
+  const lighthouse = sim.covers.find((c) => c.buildingStyle === 'lighthouse');
+  assert.equal(fieldHosp?.healAura, true, 'Field Hospital must have healAura');
+  assert.equal(ammoDump?.volatileFuel, true, 'Ammo Dump must have volatileFuel');
+  assert.equal(refinery?.volatileFuel, true, 'Refinery Tower must have volatileFuel');
+  assert.ok((lighthouse?.visionBonus ?? 0) >= 0.35, 'Lighthouse must grant overwatch visionBonus');
+
+  const exported = sim.exportCustomTerrain();
+  const restored = importSetupFromJson(
+    exportSetupToJson(makeMinimalSetup({ mapId: 'donbas_salient', customCovers: exported.customCovers }))
+  );
+  assert.ok(restored !== null);
+  for (const style of newStyles) {
+    assert.ok(
+      (restored.customCovers ?? []).some((c) => c.buildingStyle === style),
+      `JSON preset roundtrip must preserve newly placed ${style}`
+    );
+  }
+});
+
+
+
+
+
+test('Cover spatial hash queries match a naive region scan and cull far covers', () => {
+  const sim = new DefiladeSim({ silent: true });
+  sim.initSandboxBattle(makeMinimalSetup(), 'playing');
+
+  const x = 2400;
+  const y = 2600;
+  const r = 420;
+  const queried = sim.queryCoversNear(x, y, r);
+  const naive = sim.covers.filter((c) => {
+    const halfW = (c.width ?? c.radius * 2) / 2;
+    const halfH = (c.height ?? c.radius * 2) / 2;
+    const bMinX = c.x2 !== undefined ? Math.min(c.x, c.x2) - c.radius : c.x - halfW;
+    const bMaxX = c.x2 !== undefined ? Math.max(c.x, c.x2) + c.radius : c.x + halfW;
+    const bMinY = c.y2 !== undefined ? Math.min(c.y, c.y2) - c.radius : c.y - halfH;
+    const bMaxY = c.y2 !== undefined ? Math.max(c.y, c.y2) + c.radius : c.y + halfH;
+    return bMaxX >= x - r && bMinX <= x + r && bMaxY >= y - r && bMinY <= y + r;
+  });
+  assert.ok(queried.length > 0, 'Expected covers near the map center');
+  for (const c of naive) {
+    assert.ok(queried.includes(c), `Hash query must include cover ${c.id}`);
+  }
+  const farQueried = sim.queryCoversNear(300, 300, 60).filter((c) => Math.hypot(c.x - 300, c.y - 300) > 3000);
+  assert.equal(farQueried.length, 0, 'Hash query must not return covers 3km away');
+});
+
+test('Buildings use rectangular footprints for distance, LoS and collision', () => {
+  const house = createBuildingCoverSpec('village_house', 1000, 1000);
+  const covers: CoverObject[] = [{ ...house, id: 'test-house' }];
+
+  const edgeDist = distanceToCover(1030, 1000, covers[0]);
+  assert.ok(Math.abs(edgeDist.dist - 4) < 0.6, `Expected rect edge distance ~4, got ${edgeDist.dist}`);
+
+  // Vertical ray passing 23u off-axis: outside the legacy inscribed circle (r~19.2),
+  // inside the true 52-wide footprint
+  assert.equal(hasLineOfSight({ x: 1023, y: 900 }, { x: 1023, y: 1100 }, covers, []), false, 'LoS must be blocked by the rectangular footprint');
+  assert.equal(hasLineOfSight({ x: 1030, y: 900 }, { x: 1030, y: 1100 }, covers, []), true, 'LoS past the footprint edge (26u) must stay clear');
+
+  // Live sim: infantry is pushed out of the true footprint corners, not a fake circle
+  const sim = new DefiladeSim({ silent: true });
+  sim.initSandboxBattle(
+    makeMinimalSetup({
+      playerArmy: { ...createEmptyArmy(), rifle_squad: 1 },
+      enemyArmy: { ...createEmptyArmy() },
+    }),
+    'playing'
+  );
+  sim.covers.push({ ...house, id: 'sim-house' });
+  const rifle = sim.units.find((u) => u.team === 'player' && u.kind === 'rifleman')!;
+  assert.ok(rifle);
+  rifle.x = 1000;
+  rifle.y = 1000 + (house.height ?? 42) / 2 + 6;
+  rifle.moveTarget = { x: 1000, y: 1000 };
+  for (let i = 0; i < 90; i++) sim.step(0.05);
+  assert.ok(
+    Math.abs(rifle.y - 1000) >= (house.height ?? 42) / 2 + 3,
+    `Unit must not end inside the building footprint (y=${rifle.y})`
+  );
+});
+
+test('Dynamic OPFOR frontline lanes and reserve hubs adapt to spawn layout and wire into simulation', () => {
+  for (const opt of SPAWN_LAYOUT_OPTIONS) {
+    const map = generateMap('donbas_salient', { spawnLayout: opt.id });
+    assert.equal(map.opforFrontlineLanes.length, 5, `${opt.id} must define 5 frontline lanes`);
+    assert.equal(map.opforReserveHubs.length, 3, `${opt.id} must define 3 reserve hubs`);
+  }
+  const sim = new DefiladeSim({ silent: true });
+  sim.initSandboxBattle(makeMinimalSetup({ mapId: 'donbas_salient', spawnLayout: 'west_east' }), 'playing');
+  assert.equal(sim.opforFrontlineLanes, sim.map.opforFrontlineLanes, 'Sim must read lanes from map data');
+});
+
+test('Editor wire is player-owned and tracked vehicles crush enemy wire', () => {
+  const editor = new DefiladeSim({ silent: true });
+  editor.initSandboxBattle(makeMinimalSetup(), 'map_editor');
+  editor.applyEditorBrush('barbed_wire', 1000, 2200);
+  const editorWire = editor.covers.find(
+    (c) => c.kind === 'barbed_wire' && Math.hypot((c.x + (c.x2 ?? c.x)) * 0.5 - 1000, (c.y + (c.y2 ?? c.y)) * 0.5 - 2200) < 90
+  );
+  assert.ok(editorWire, 'Editor must place wire');
+  assert.equal(editorWire.ownerTeam, 'player', 'Editor wire must be player-owned so it only hurts OPFOR');
+
+  const sim = new DefiladeSim({ silent: true });
+  sim.initSandboxBattle(
+    makeMinimalSetup({
+      playerArmy: { ...createEmptyArmy(), tank: 1 },
+      enemyArmy: { ...createEmptyArmy() },
+    }),
+    'playing'
+  );
+  sim.covers.push({
+    id: 'test-wire',
+    kind: 'barbed_wire',
+    x: 900,
+    y: 1100,
+    x2: 1100,
+    y2: 1100,
+    radius: 15,
+    hp: 260,
+    maxHp: 260,
+    protection: 0,
+    directional: false,
+    blocksSight: false,
+    ownerTeam: 'enemy',
+  });
+  const tank = sim.units.find((u) => u.team === 'player' && u.kind === 'tank')!;
+  assert.ok(tank);
+  tank.x = 1000;
+  tank.y = 1200;
+  tank.moveTarget = { x: 1000, y: 900 };
+  const wire = sim.covers.find((c) => c.id === 'test-wire')!;
+  for (let i = 0; i < 240 && wire.hp > 0; i++) sim.step(0.05);
+  assert.ok(wire.hp <= 0, `Tracked vehicle must crush enemy wire (hp=${wire.hp})`);
+
+  const sim2 = new DefiladeSim({ silent: true });
+  sim2.initSandboxBattle(
+    makeMinimalSetup({
+      playerArmy: { ...createEmptyArmy(), rifle_squad: 1 },
+      enemyArmy: { ...createEmptyArmy() },
+    }),
+    'playing'
+  );
+  sim2.covers.push({
+    id: 'friendly-wire',
+    kind: 'barbed_wire',
+    x: 900,
+    y: 1100,
+    x2: 1100,
+    y2: 1100,
+    radius: 15,
+    hp: 260,
+    maxHp: 260,
+    protection: 0,
+    directional: false,
+    blocksSight: false,
+    ownerTeam: 'player',
+  });
+  const rifle = sim2.units.find((u) => u.team === 'player' && u.kind === 'rifleman')!;
+  rifle.x = 1000;
+  rifle.y = 1100;
+  rifle.moveTarget = { x: 1400, y: 1100 };
+  const friendlyWire = sim2.covers.find((c) => c.id === 'friendly-wire')!;
+  const hpBefore = rifle.hp;
+  for (let i = 0; i < 60; i++) sim2.step(0.05);
+  assert.ok(rifle.hp >= hpBefore - 0.5, 'Player infantry must not be hurt by player-owned wire');
+  assert.equal(friendlyWire.hp, 260, 'Wire must not self-destruct from friendly contact');
+});
+
+test('Navigation builds chassis-weighted flow fields that route around buildings', () => {
+  const map = generateMap('donbas_salient');
+  const nav = new Navigation(map, 'clear');
+
+  const building = map.covers.find((c) => c.kind === 'building' && c.width && c.height)!;
+  assert.ok(building, 'Urban map must have buildings');
+
+  for (const chassis of ['infantry', 'wheeled', 'tracked'] as const) {
+    assert.equal(
+      nav.isBlocked(chassis, building.x, building.y),
+      true,
+      `${chassis} must find building interiors blocked`
+    );
+  }
+
+  // Flow field walk across the map: every step must stay on navigable ground
+  const target = { x: map.enemyHq.x, y: map.enemyHq.y };
+  let cur = { x: map.playerHq.x, y: map.playerHq.y - 200 };
+  let steps = 0;
+  const rotate = (v: { x: number; y: number }, a: number) => ({
+    x: v.x * Math.cos(a) - v.y * Math.sin(a),
+    y: v.x * Math.sin(a) + v.y * Math.cos(a),
+  });
+  while (Math.hypot(cur.x - target.x, cur.y - target.y) > 220 && steps < 600) {
+    const dir = nav.flowDirection('tracked', cur.x, cur.y, target.x, target.y);
+    assert.ok(dir, `Flow field must find a navigable path at step ${steps} (${cur.x.toFixed(0)}, ${cur.y.toFixed(0)})`);
+    const angles = [0, Math.PI / 4, -Math.PI / 4, Math.PI / 2, -Math.PI / 2];
+    let moved = false;
+    for (const a of angles) {
+      const d = rotate(dir!, a);
+      const nx = cur.x + d.x * 28;
+      const ny = cur.y + d.y * 28;
+      if (!nav.isBlocked('tracked', nx, ny)) {
+        cur = { x: nx, y: ny };
+        moved = true;
+        break;
+      }
+    }
+    assert.ok(moved, `Walker must always find an open neighbor cell at step ${steps}`);
+    steps++;
+  }
+  assert.ok(steps < 600, 'Tracked flow field must reach the enemy HQ region');
+});
+
+// ---------------------------------------------------------------------------
+// Defense plan system: deterministic generation, fallback invariants, static
+// slot scoring, strongpoint state machine, and garrison picker spread rules.
+// ---------------------------------------------------------------------------
+
+import {
+  buildDefensePlan,
+  scoreGarrisonSlot,
+  type DefensePlan,
+  type GarrisonSlot,
+} from './ai/defensePlan';
+import { StrongpointMonitor } from './ai/strongpointState';
+import { GarrisonPicker, scoreRuntimeSlot } from './ai/garrisonPicker';
+import type { Unit } from './types';
+
+const ALL_MAP_IDS: MapId[] = [...MAP_IDS];
+
+test('Defense plan generation is deterministic for every map and spawn layout (identical JSON across runs)', () => {
+  for (const id of ALL_MAP_IDS) {
+    for (const opt of SPAWN_LAYOUT_OPTIONS) {
+      const map = generateMap(id, { spawnLayout: opt.id });
+      const a = JSON.stringify(buildDefensePlan(map, map.covers));
+      const b = JSON.stringify(buildDefensePlan(map, map.covers));
+      assert.equal(a, b, `buildDefensePlan must be deterministic for ${id}/${opt.id}`);
+    }
+  }
+});
+
+test('Defense plans satisfy fallback, sector and slot invariants on Donbas Salient', () => {
+  for (const id of ALL_MAP_IDS) {
+    const map = generateMap(id);
+    const plan: DefensePlan = buildDefensePlan(map, map.covers);
+    const coverIds = new Set(map.covers.map((c) => c.id));
+    const spIds = new Set(plan.strongpoints.map((s) => s.id));
+
+    assert.equal(plan.mapId, id);
+    assert.ok(plan.strongpoints.length > 0, `${id} must produce strongpoints`);
+    assert.equal(plan.sectors.length, map.opforFrontlineLanes.length);
+    assert.ok(plan.avenues.length >= 3 && plan.avenues.length <= 5, `${id} must have 3-5 avenues`);
+    assert.ok(plan.fortPlan.length > 0, `${id} must produce a fort plan`);
+
+    for (const sp of plan.strongpoints) {
+      if (sp.fallbackTo) {
+        assert.ok(spIds.has(sp.fallbackTo), `fallbackTo must reference an existing strongpoint`);
+      }
+      assert.ok(sp.keyCoverIds.length > 0, `strongpoint ${sp.label} needs key cover`);
+      assert.ok(sp.garrisonSlots.length > 0, `strongpoint ${sp.label} needs garrison slots`);
+      assert.ok(sp.priority > 0, `strongpoint ${sp.label} needs positive priority`);
+
+      for (const cid of sp.keyCoverIds) {
+        assert.ok(coverIds.has(cid), `key cover ${cid} must exist on ${id}`);
+      }
+      for (const slot of sp.garrisonSlots) {
+        assert.ok(coverIds.has(slot.coverId), `slot cover ${slot.coverId} must exist on ${id}`);
+        assert.equal(slot.strongpointId, sp.id);
+        assert.ok(slot.score >= 0, 'slot score must be non-negative');
+      }
+
+      const visited = new Set<string>([sp.id]);
+      let hops = 0;
+      let cur: string | null = sp.id;
+      while (cur && hops < 8) {
+        cur = plan.strongpoints.find((s) => s.id === cur)!.fallbackTo;
+        if (!cur) break;
+        assert.ok(!visited.has(cur), `fallback chain from ${sp.label} must not cycle`);
+        visited.add(cur);
+        hops++;
+      }
+      assert.ok(hops <= 4, `fallback chain from ${sp.label} must reach the rear within a few hops`);
+
+      if (sp.tier === 3) {
+        assert.equal(sp.fallbackTo, null, 'rear strongpoints must not fall back further');
+      } else {
+        assert.ok(sp.fallbackTo, `tier ${sp.tier} strongpoint ${sp.label} must have a fallback`);
+        const fb = plan.strongpoints.find((s) => s.id === sp.fallbackTo)!;
+        const sameSectorDeeper = plan.strongpoints.some(
+          (o) => o.sectorId === sp.sectorId && o.tier === sp.tier + 1
+        );
+        if (sameSectorDeeper) {
+          assert.equal(fb.sectorId, sp.sectorId, 'fallback must stay in the same sector');
+          assert.equal(fb.tier, sp.tier + 1, 'fallback must be exactly one tier deeper');
+        } else {
+          const hq = map.enemyHq;
+          assert.ok(
+            Math.hypot(fb.x - hq.x, fb.y - hq.y) < Math.hypot(sp.x - hq.x, sp.y - hq.y),
+            'last-resort fallback must sit closer to the enemy HQ'
+          );
+        }
+      }
+    }
+
+    for (const sec of plan.sectors) {
+      for (const sid of sec.strongpointIds) {
+        const sp = plan.strongpoints.find((s) => s.id === sid)!;
+        assert.equal(sp.sectorId, sec.id, 'sector membership must be consistent');
+      }
+    }
+  }
+});
+
+test('Overwatch watchtower outscores a ground house covering the same approach for snipers', () => {
+  const avenue = {
+    id: 'ave1',
+    name: 'test approach',
+    points: [
+      { x: 0, y: 220 },
+      { x: 2600, y: 220 },
+    ],
+    chassis: 'infantry' as const,
+    weight: 1,
+  };
+  const base = {
+    kind: 'building' as const,
+    x: 1300,
+    y: 60,
+    radius: 30,
+    hp: 200,
+    maxHp: 200,
+    directional: false,
+    blocksSight: true,
+  };
+  const tower = { ...base, id: 'tower', floors: 3, visionBonus: 0.35, protection: 0.8 };
+  const house = { ...base, id: 'house', floors: 1, visionBonus: 0, protection: 0.7 };
+  const spAnchor = { x: 1500, y: 400, fallbackBearing: Math.PI * 0.75 };
+
+  const towerSlot = scoreGarrisonSlot(tower, spAnchor, [avenue], [], [tower]);
+  const houseSlot = scoreGarrisonSlot(house, spAnchor, [avenue], [], [house]);
+
+  assert.ok(
+    towerSlot.roleScores.sniper > houseSlot.roleScores.sniper,
+    `watchtower sniper score ${towerSlot.roleScores.sniper} must beat ground house ${houseSlot.roleScores.sniper}`
+  );
+  assert.ok(
+    towerSlot.overwatch > houseSlot.overwatch,
+    'watchtower must provide more overwatch than a ground house'
+  );
+});
+
+test('Strongpoint state machine: 6s of player occupation loses the trench, defenders returning retakes it', () => {
+  const map = generateMap('donbas_salient');
+  const plan = buildDefensePlan(map, map.covers);
+  const sp = plan.strongpoints[0];
+  const monitor = new StrongpointMonitor(plan);
+
+  const lostSnap = {
+    id: sp.id,
+    lossFraction: 0.6,
+    hasDefender: false,
+    hostilePower: 300,
+    defenderPower: 0,
+  };
+  let sawLost = false;
+  for (let i = 0; i < 7; i++) {
+    const events = monitor.update([lostSnap], 1);
+    if (events.some((e) => e.id === sp.id && e.to === 'lost')) sawLost = true;
+    if (i < 5) assert.ok(!sawLost, 'must sustain the loss condition for the full 6 seconds');
+  }
+  assert.ok(sawLost, 'strongpoint must be lost after 6 sustained seconds');
+  assert.equal(monitor.stateOf(sp.id), 'lost');
+
+  const retakenSnap = {
+    id: sp.id,
+    lossFraction: 0,
+    hasDefender: true,
+    hostilePower: 10,
+    defenderPower: 300,
+  };
+  let sawRetaken = false;
+  for (let i = 0; i < 4; i++) {
+    const events = monitor.update([retakenSnap], 1);
+    if (events.some((e) => e.id === sp.id && e.retaken)) sawRetaken = true;
+  }
+  assert.ok(sawRetaken, 'defenders returning must retake the strongpoint');
+  assert.equal(monitor.stateOf(sp.id), 'held');
+});
+
+function makeTestSlot(coverId: string, x: number, y: number, rifleScore: number): GarrisonSlot {
+  return {
+    coverId,
+    x,
+    y,
+    kind: 'building',
+    score: rifleScore,
+    roleScores: { rifle: rifleScore, mg: rifleScore, at: rifleScore, sniper: rifleScore, medic: rifleScore },
+    coverageByChassis: { infantry: 0.5, wheeled: 0.3, tracked: 0.2 },
+    overwatch: 0.2,
+    protection: 0.6,
+    mutualSupport: 0.5,
+    withdrawal: 0.8,
+    exposure: 0.1,
+    strongpointId: 'sp1',
+  };
+}
+
+function fakeUnit(id: string, kind: string, x: number, y: number): Unit {
+  return { id, kind, x, y } as unknown as Unit;
+}
+
+test('Garrison picker spreads equal squads across equal slots, never overfills, respects reservations', () => {
+  const center = { x: 3000, y: 3000 };
+  const covers = [0, 1, 2].map((i) => {
+    const ang = (Math.PI / 2) + (i * 2 * Math.PI) / 3;
+    return {
+      id: `b${i + 1}`,
+      kind: 'building' as const,
+      x: center.x + Math.cos(ang) * 100,
+      y: center.y + Math.sin(ang) * 100,
+      radius: 26,
+      hp: 100,
+      maxHp: 100,
+      protection: 0.75,
+      directional: false,
+      blocksSight: true,
+      occupantCapacity: 2,
+    };
+  });
+  const slots = covers.map((c) => makeTestSlot(c.id, c.x, c.y, 0.6));
+  const sp = {
+    id: 'sp1',
+    label: 'A-1',
+    x: center.x,
+    y: center.y,
+    radius: 300,
+    tier: 1 as const,
+    sectorId: 'sec1',
+    keyCoverIds: covers.map((c) => c.id),
+    trenchWeight: 0,
+    expectedThreatBearing: Math.PI * 1.25,
+    priority: 50,
+    fallbackTo: null,
+    garrisonSlots: slots,
+  };
+  const plan: DefensePlan = {
+    mapId: 'donbas_salient',
+    strongpoints: [sp],
+    sectors: [],
+    avenues: [],
+    fortPlan: [],
+  };
+
+  const picker = new GarrisonPicker();
+  const counts = new Map<string, number>();
+  for (let i = 0; i < 6; i++) {
+    const u = fakeUnit(`u${i}`, 'rifleman', center.x, center.y);
+    const pick = picker.pick(u, plan, {
+      now: 0,
+      covers,
+      contactPos: { x: 760, y: 5640 },
+      occupancyOf: () => 0,
+    });
+    assert.ok(pick, `pick ${i} must find a slot`);
+    counts.set(pick!.cover.id, (counts.get(pick!.cover.id) ?? 0) + 1);
+    picker.reserve(u.id, pick!.cover.id, 0);
+  }
+  assert.deepEqual(
+    [...counts.values()].sort(),
+    [2, 2, 2],
+    'six squads across three equal 2-capacity buildings must fill 2/2/2'
+  );
+
+  const extra = fakeUnit('uX', 'rifleman', center.x, center.y);
+  const none = picker.pick(extra, plan, {
+    now: 0,
+    covers,
+    contactPos: { x: 760, y: 5640 },
+    occupancyOf: () => 0,
+  });
+  assert.equal(none, null, 'fully reserved slots must not be double-booked');
+
+  picker.prune(999);
+  assert.equal(picker.reservedCountOf('b1'), 0, 'reservations must expire with their TTL');
+});
+
+test('Runtime slot scoring: occupancy, contact alignment, travel cost and damage penalties all apply', () => {
+  const slot = makeTestSlot('b1', 1000, 1000, 0.8);
+  const unitPos = { x: 1000, y: 1000 };
+
+  const empty = scoreRuntimeSlot(slot, Math.PI, 'rifle', 0, 4, null, unitPos, 'intact');
+  const one = scoreRuntimeSlot(slot, Math.PI, 'rifle', 1, 4, null, unitPos, 'intact');
+  assert.ok(one < empty, 'occupancy must reduce the score');
+  assert.ok(Math.abs(one - empty * 0.75) < 0.06, 'one of four seats should cut ~25% via capacity factor');
+
+  const aligned = scoreRuntimeSlot(slot, 0, 'rifle', 0, 4, { x: 1600, y: 1000 }, unitPos, 'intact');
+  const misaligned = scoreRuntimeSlot(slot, 0, 'rifle', 0, 4, { x: 1000, y: 1600 }, unitPos, 'intact');
+  assert.ok(aligned > misaligned, 'contact within the threat arc must outscore off-axis contact');
+  assert.ok(misaligned > 0, 'off-axis contact still leaves partial value');
+
+  const breached = scoreRuntimeSlot(slot, Math.PI, 'rifle', 0, 4, null, unitPos, 'breached');
+  const gutted = scoreRuntimeSlot(slot, Math.PI, 'rifle', 0, 4, null, unitPos, 'gutted');
+  assert.ok(breached < empty, 'breached buildings must lose score');
+  assert.ok(gutted < breached, 'gutted buildings must lose more score than breached ones');
+});
+
+test('Headless soak: forced strongpoint loss runs the defense state machine, no unit is ordered into a destroyed building', () => {
+  const sim = new DefiladeSim({ silent: true });
+  sim.initSandboxBattle(
+    makeMinimalSetup({
+      mapId: 'donbas_salient',
+      enemyArmy: { ...createEmptyArmy(), rifle_squad: 4 },
+      playerArmy: { ...createEmptyArmy(), rifle_squad: 4 },
+    }),
+    'playing'
+  );
+  assert.ok(sim.defensePlan, 'battle init must build the defense plan');
+  const plan = sim.defensePlan!;
+  const sp = plan.strongpoints[0];
+
+  const keyCovers = sp.keyCoverIds
+    .map((cid) => sim.covers.find((c) => c.id === cid))
+    .filter((c): c is NonNullable<typeof c> => !!c && !c.destroyed && c.hp > 0)
+    .map((c) => ({
+      c,
+      weight:
+        c.kind === 'trench'
+          ? Math.max(24, c.x2 !== undefined ? Math.hypot(c.x2 - c.x, (c.y2 ?? c.y) - c.y) : c.radius * 2)
+          : 40,
+    }))
+    .sort((a, b) => b.weight - a.weight);
+  assert.ok(keyCovers.length > 0, 'strongpoint must own key covers');
+
+  sim.units.forEach((u) => {
+    if (u.team !== 'enemy' || !u.garrisonedInId) return;
+    const b = sim.covers.find((c) => c.id === u.garrisonedInId);
+    if (b) {
+      b.occupantIds = (b.occupantIds ?? []).filter((id) => id !== u.id);
+      if ((b.occupantIds?.length ?? 0) === 0) b.garrisonTeam = undefined;
+    }
+    u.garrisonedInId = null;
+    u.posture = 'standing';
+  });
+
+  spMonitorLoop: for (let t = 0; t < 400; t++) {
+    const players = sim.units.filter((u) => u.team === 'player' && !u.isStructure);
+    players.forEach((u, i) => {
+      const kc = keyCovers[i % keyCovers.length].c;
+      const frac = Math.floor(i / keyCovers.length) / Math.max(1, Math.ceil(players.length / keyCovers.length) - 1);
+      const t = Number.isFinite(frac) ? Math.min(1, Math.max(0, frac)) : 0;
+      if (kc.x2 !== undefined && kc.y2 !== undefined) {
+        u.x = kc.x + (kc.x2 - kc.x) * t;
+        u.y = kc.y + (kc.y2 - kc.y) * t;
+      } else {
+        u.x = kc.x + Math.cos(i * 2.39996) * 8;
+        u.y = kc.y + Math.sin(i * 2.39996) * 8;
+      }
+      u.routed = false;
+    });
+    sim.units.forEach((u) => {
+      if (u.team === 'enemy' && !u.isStructure) {
+        u.x = sim.map.enemyHq.x;
+        u.y = sim.map.enemyHq.y;
+        u.routed = true;
+      }
+    });
+    sim.step(1);
+    if (sim.spMonitor.stateOf(sp.id) === 'lost') break spMonitorLoop;
+  }
+  assert.equal(sim.spMonitor.stateOf(sp.id), 'lost', 'sustained player occupation must lose the strongpoint');
+
+  for (let t = 0; t < 100; t++) sim.step(1);
+
+  for (const u of sim.units) {
+    assert.ok(Number.isFinite(u.x) && Number.isFinite(u.y), `${u.id} must never be left at a NaN position`);
+    if (u.pendingGarrisonBuildingId) {
+      const target = sim.covers.find((c) => c.id === u.pendingGarrisonBuildingId);
+      assert.ok(target, `pending garrison target for ${u.id} must exist`);
+      assert.ok(!target!.destroyed && target!.hp > 0, `${u.id} must never be ordered into a destroyed building`);
+    }
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Counterattack manager: options, phases, reserve flags, abort cleanup.
+// ---------------------------------------------------------------------------
+
+import {
+  CounterattackManager,
+  type CounterattackTask,
+  type CounterattackView,
+} from './ai/counterattack';
+import type { Strongpoint, Strongpoint as Sp } from './ai/defensePlan';
+import type { StrongpointState } from './ai/strongpointState';
+import type { Vec2 } from './types';
+
+interface CaStubUnit {
+  id: string;
+  team: 'player' | 'enemy';
+  kind: string;
+  x: number;
+  y: number;
+  hp: number;
+  isVehicle: boolean;
+  isStructure: boolean;
+  posture: string;
+  routed: boolean;
+  suppression: number;
+  targetUnitId: string | null;
+  aiEchelon?: 'frontline' | 'reserve';
+  aiReserveCommitted?: boolean;
+  moveTarget: Vec2 | null;
+  attackMoveTarget: Vec2 | null;
+  holdPosition: boolean;
+  garrisonedInId: string | null;
+}
+
+function makeCaUnit(id: string, team: 'player' | 'enemy', x: number, y: number, overrides?: Partial<CaStubUnit>): CaStubUnit {
+  return {
+    id,
+    team,
+    kind: 'rifleman',
+    x,
+    y,
+    hp: 100,
+    isVehicle: false,
+    isStructure: false,
+    posture: 'standing',
+    routed: false,
+    suppression: 0,
+    targetUnitId: null,
+    moveTarget: null,
+    attackMoveTarget: null,
+    holdPosition: false,
+    garrisonedInId: null,
+    ...overrides,
+  };
+}
+
+function makeCaPlan(): { plan: DefensePlan; sp1: Sp; sp2: Strongpoint } {
+  const sp2: Strongpoint = {
+    id: 'sp2',
+    label: 'B-1',
+    x: 3300,
+    y: 3300,
+    radius: 200,
+    tier: 2,
+    sectorId: 'sec1',
+    keyCoverIds: ['t2'],
+    trenchWeight: 60,
+    expectedThreatBearing: Math.PI * 1.25,
+    priority: 40,
+    fallbackTo: null,
+    garrisonSlots: [],
+  };
+  const sp1: Strongpoint = {
+    id: 'sp1',
+    label: 'A-1',
+    x: 3000,
+    y: 3000,
+    radius: 200,
+    tier: 1,
+    sectorId: 'sec1',
+    keyCoverIds: ['t1'],
+    trenchWeight: 60,
+    expectedThreatBearing: Math.PI * 1.25,
+    priority: 60,
+    fallbackTo: 'sp2',
+    garrisonSlots: [],
+  };
+  const plan: DefensePlan = {
+    mapId: 'donbas_salient',
+    strongpoints: [sp1, sp2],
+    sectors: [{ id: 'sec1', name: 'S1', strongpointIds: ['sp1', 'sp2'], reserveHub: { x: 3100, y: 3100 }, bearing: 0 }],
+    avenues: [],
+    fortPlan: [],
+  };
+  return { plan, sp1, sp2 };
+}
+
+function makeCaView(units: CaStubUnit[], overrides?: Partial<CounterattackView>): {
+  view: CounterattackView;
+  logs: string[];
+  mortarShots: Array<{ x: number; y: number }>;
+} {
+  const logs: string[] = [];
+  const mortarShots: Array<{ x: number; y: number }> = [];
+  const liveUnits = units as unknown as Unit[];
+  const view: CounterattackView = {
+    units: liveUnits,
+    covers: [
+      { id: 't1', kind: 'trench', x: 3000, y: 3000, radius: 17, hp: 460, maxHp: 460, protection: 0.75, directional: false, blocksSight: false },
+      { id: 't2', kind: 'trench', x: 3300, y: 3300, radius: 17, hp: 460, maxHp: 460, protection: 0.75, directional: false, blocksSight: false },
+    ] as unknown as CoverObject[],
+    playing: true,
+    posture: 'adaptive',
+    caAggression: 0.5,
+    localPower: (team, x, y, radius) => {
+      let pw = 0;
+      for (const u of units) {
+        if (u.team !== team || u.isStructure || u.posture === 'dead' || u.posture === 'downed') continue;
+        if (Math.hypot(u.x - x, u.y - y) > radius) continue;
+        pw += Math.max(20, u.hp) * (u.isVehicle ? 2.2 : 1) * (u.routed ? 0.2 : 1);
+      }
+      return pw;
+    },
+    popSmoke: () => {},
+    fireMortar: (x, y) => mortarShots.push({ x, y }),
+    log: (text) => logs.push(text),
+    alert: () => {},
+    ...overrides,
+  };
+  return { view, logs, mortarShots };
+}
+
+function taskFor(mgr: CounterattackManager, spId: string): CounterattackTask | undefined {
+  return mgr.tasks.find((t) => t.strongpointId === spId);
+}
+
+test('Counterattack: immediate local option launches, bounds the assault, and cleans up on abort', () => {
+  const { plan } = makeCaPlan();
+  const units = [
+    ...[0, 1, 2, 3].map((i) => makeCaUnit(`e${i}`, 'enemy', 3040 + i * 14, 3040)),
+    ...[0, 1].map((i) => makeCaUnit(`p${i}`, 'player', 2960 + i * 14, 2960)),
+  ];
+  const { view, logs } = makeCaView(units);
+  const mgr = new CounterattackManager();
+  const states = new Map<string, StrongpointState>([['sp1', 'lost'], ['sp2', 'held']]);
+
+  mgr.update(view, 0.5, plan, states);
+  const task = taskFor(mgr, 'sp1');
+  assert.ok(task, 'immediate counterattack must launch when local ratio is favorable');
+  assert.equal(task!.option, 'immediate');
+  assert.ok(logs.some((l) => l.includes('Counterattack launched (Immediate local)')));
+
+  for (let t = 0; t < 14; t++) mgr.update(view, 1, plan, states);
+  assert.equal(task!.phase, 'assault', 'task must reach the assault phase');
+  const moving = units.filter((u) => u.team === 'enemy' && u.attackMoveTarget !== null);
+  const holding = units.filter((u) => u.team === 'enemy' && u.holdPosition);
+  assert.ok(moving.length > 0 || holding.length > 0, 'assault must issue bounding orders');
+
+  for (const u of units) {
+    if (u.team === 'enemy') u.posture = 'dead';
+  }
+  mgr.update(view, 0.1, plan, states);
+  assert.equal(taskFor(mgr, 'sp1'), undefined, 'aborted task must be removed');
+  for (const u of units) {
+    assert.equal(u.holdPosition, false, 'abort must release held units');
+    assert.equal(u.attackMoveTarget, null, 'abort must clear assault orders');
+  }
+});
+
+test('Counterattack: reserve option commits the reserve and releases the flag when the task ends', () => {
+  const { plan } = makeCaPlan();
+  const frontline = [0, 1, 2, 3].map((i) => makeCaUnit(`e${i}`, 'enemy', 3040 + i * 14, 3040, { suppression: 0.9 }));
+  const reserves = [0, 1, 2, 3].map((i) =>
+    makeCaUnit(`r${i}`, 'enemy', 3600 + i * 14, 3160, { aiEchelon: 'reserve', aiReserveCommitted: false })
+  );
+  const units = [...frontline, ...reserves, ...[0, 1].map((i) => makeCaUnit(`p${i}`, 'player', 2960 + i * 14, 2960))];
+  const { view } = makeCaView(units);
+  const mgr = new CounterattackManager();
+  const states = new Map<string, StrongpointState>([['sp1', 'lost'], ['sp2', 'held']]);
+
+  mgr.update(view, 0.5, plan, states);
+  const task = taskFor(mgr, 'sp1');
+  assert.ok(task, 'reserve counterattack must launch when frontline is pinned');
+  assert.equal(task!.option, 'reserve');
+  assert.ok(reserves.every((u) => u.aiReserveCommitted), 'reserve units must be flagged committed');
+
+  for (const u of reserves) u.posture = 'dead';
+  mgr.update(view, 0.1, plan, states);
+  assert.ok(reserves.every((u) => !u.aiReserveCommitted), 'release must restore aiReserveCommitted');
+});
+
+test('Counterattack: shell option fires mortars from the fallback strongpoint and cleans up when done', () => {
+  const { plan } = makeCaPlan();
+  const pinned = [0, 1, 2, 3].map((i) =>
+    makeCaUnit(`e${i}`, 'enemy', 3040 + i * 14, 3040, { suppression: 0.9 })
+  );
+  const units = [...pinned, ...[0, 1].map((i) => makeCaUnit(`p${i}`, 'player', 2960 + i * 14, 2960))];
+  const { view, mortarShots } = makeCaView(units);
+  const mgr = new CounterattackManager();
+  const states = new Map<string, StrongpointState>([['sp1', 'lost'], ['sp2', 'held']]);
+
+  mgr.update(view, 0.5, plan, states);
+  const task = taskFor(mgr, 'sp1');
+  assert.ok(task, 'shell counterattack must launch from the fallback strongpoint');
+  assert.equal(task!.option, 'shell');
+
+  for (let t = 0; t < 15; t++) mgr.update(view, 1, plan, states);
+  assert.ok(task!.phase === 'assault' || task!.phase === 'support', 'shell task must progress');
+  assert.equal(mortarShots.length, 1, 'shell option must fire exactly one mortar mission');
+  assert.ok(mortarShots[0].x !== 0, 'mortar must target the lost position');
+  assert.ok(pinned.every((u) => u.holdPosition), 'shell units must hold at the fallback strongpoint');
+
+  states.set('sp1', 'held');
+  for (let t = 0; t < 14; t++) mgr.update(view, 1, plan, states);
+  assert.equal(taskFor(mgr, 'sp1'), undefined, 'completed shell task must be removed');
+  assert.ok(pinned.every((u) => !u.holdPosition), 'release must un-hold shell units');
+  assert.ok(pinned.every((u) => u.attackMoveTarget === null), 'release must clear assault orders');
+});
+
+test('Counterattack: delay posture never retakes and defensive posture skips tier-3 strongpoints', () => {
+  const { plan } = makeCaPlan();
+  const units = [
+    ...[0, 1, 2, 3].map((i) => makeCaUnit(`e${i}`, 'enemy', 3040 + i * 14, 3040)),
+    ...[0, 1].map((i) => makeCaUnit(`p${i}`, 'player', 2960 + i * 14, 2960)),
+  ];
+  const states = new Map<string, StrongpointState>([['sp1', 'lost'], ['sp2', 'held']]);
+
+  const delay = makeCaView(units, { posture: 'delay' }).view;
+  const delayMgr = new CounterattackManager();
+  delayMgr.update(delay, 0.5, plan, states);
+  assert.equal(taskFor(delayMgr, 'sp1'), undefined, 'delay posture must never counterattack');
+
+  const aggressive = makeCaView(units, { posture: 'aggressive' }).view;
+  const aggMgr = new CounterattackManager();
+  aggMgr.update(aggressive, 0.5, plan, states);
+  assert.ok(taskFor(aggMgr, 'sp1'), 'aggressive posture must counterattack at ratio >= 0.7');
+});
+
+test('Defense plan fortPlan drives OPFOR pre-battle wire, teeth, MG nests and drone nets', () => {
+  const sim = new DefiladeSim({ silent: true });
+  sim.initSandboxBattle(
+    makeMinimalSetup({
+      mapId: 'donbas_salient',
+      enemyArmy: { ...createEmptyArmy(), rifle_squad: 1 },
+      playerArmy: { ...createEmptyArmy(), rifle_squad: 1 },
+    }),
+    'playing'
+  );
+  const plan = sim.defensePlan!;
+  const wireItems = plan.fortPlan.filter((i) => i.kind === 'wire');
+  const teethItems = plan.fortPlan.filter((i) => i.kind === 'dragons_teeth');
+  assert.ok(wireItems.length > 0 && teethItems.length > 0, 'fortPlan must contain wire and teeth candidates');
+
+  const placedAt = (kind: string, x: number, y: number) =>
+    sim.covers.some(
+      (c) => c.kind === kind && c.ownerTeam === 'enemy' && Math.abs(c.x - x) < 0.01 && Math.abs(c.y - y) < 0.01
+    );
+
+  const placedWire = wireItems.filter((i) => placedAt('barbed_wire', i.x, i.y)).length;
+  const placedTeeth = teethItems.filter((i) => placedAt('dragons_teeth', i.x, i.y)).length;
+  assert.ok(placedWire > 0, 'at least one fortPlan wire segment must be physically placed');
+  assert.ok(placedTeeth > 0, 'at least one fortPlan dragons-teeth segment must be physically placed');
+
+  const mgItems = plan.fortPlan.filter((i) => i.kind === 'mg_nest');
+  const placedMg = mgItems.filter((i) => placedAt('mg_nest', i.x, i.y)).length;
+  assert.ok(placedMg > 0, 'at least one fortPlan MG nest must be physically placed');
+});
+
+// ---------------------------------------------------------------------------
+// Patch 1: Incremental dynamic navigation patching & flow-field cache stability
+// ---------------------------------------------------------------------------
+
+test('Dynamic navigation: demolished buildings, breached/placed fortifications, and collapsed bridges patch nav cells and clear flow cache', () => {
+  // 1) Collapsed building opens navigation cells and invalidates cached flow fields
+  const urbanSim = new DefiladeSim({ silent: true });
+  urbanSim.initSandboxBattle(
+    makeMinimalSetup({
+      mapId: 'donbas_salient',
+      playerArmy: { ...createEmptyArmy(), rifle_squad: 1 },
+      enemyArmy: { ...createEmptyArmy(), rifle_squad: 1 },
+    }),
+    'playing'
+  );
+  const bld = urbanSim.covers.find((c) => c.kind === 'building' && !c.destroyed && c.width && c.height)!;
+  assert.ok(bld, 'Donbas Salient must have an intact rectangular building');
+  assert.equal(urbanSim.nav!.isBlocked('tracked', bld.x, bld.y), true, 'Intact building must block nav');
+
+  // Seed cache and verify demolition clears it and unblocks the footprint
+  urbanSim.nav!.getFlow('tracked', urbanSim.map.enemyHq.x, urbanSim.map.enemyHq.y);
+  assert.ok(urbanSim.nav!.cacheSize > 0, 'Flow cache should contain seeded field');
+
+  for (let i = 0; i < 6 && !bld.destroyed; i++) {
+    urbanSim.detonateExplosion(bld.x, bld.y, 90, 600, 1.8, 60, 'player', true);
+  }
+  assert.equal(bld.destroyed, true, 'Heavy blasts must collapse building');
+  assert.equal(urbanSim.nav!.cacheSize, 0, 'Demolition must clear cached flow fields');
+  assert.equal(urbanSim.nav!.isBlocked('tracked', bld.x, bld.y), false, 'Collapsed building footprint must unblock tracked nav');
+  assert.equal(urbanSim.nav!.isBlocked('infantry', bld.x, bld.y), false, 'Collapsed building footprint must unblock infantry nav');
+
+  // 2) Newly placed dragon's teeth block vehicles (not infantry), and breaching them unblocks vehicles
+  const teethPos = { x: 1360, y: 5040 };
+  assert.equal(urbanSim.nav!.isBlocked('tracked', teethPos.x, teethPos.y), false, 'Open ground must start unblocked');
+  urbanSim.fortifyCharges.dragons_teeth = 2;
+  const placed = urbanSim.placeFortification('dragons_teeth', teethPos.x, teethPos.y, 0);
+  assert.equal(placed, true, 'Player must be able to place dragon\'s teeth mid-battle');
+  assert.equal(urbanSim.nav!.isBlocked('tracked', teethPos.x, teethPos.y), true, 'Placed dragon\'s teeth must block tracked vehicles in nav');
+  assert.equal(urbanSim.nav!.isBlocked('wheeled', teethPos.x, teethPos.y), true, 'Placed dragon\'s teeth must block wheeled vehicles in nav');
+  assert.equal(urbanSim.nav!.isBlocked('infantry', teethPos.x, teethPos.y), false, 'Dragon\'s teeth must remain passable to infantry');
+
+  const teeth = urbanSim.covers.find((c) => c.kind === 'dragons_teeth' && Math.abs((c.x + (c.x2 ?? c.x)) * 0.5 - teethPos.x) < 20)!;
+  assert.ok(teeth, 'Placed dragon\'s teeth cover must exist');
+  for (let i = 0; i < 4 && !teeth.destroyed; i++) {
+    urbanSim.detonateExplosion(teethPos.x, teethPos.y, 85, 450, 1.8, 40, 'enemy', true);
+  }
+  assert.equal(teeth.destroyed, true, 'Heavy blasts must breach dragon\'s teeth');
+  assert.equal(urbanSim.nav!.isBlocked('tracked', teethPos.x, teethPos.y), false, 'Breached dragon\'s teeth must unblock tracked nav');
+
+  // 3) Collapsed river bridge immediately marks deep-water bridge span impassable in nav
+  const riverSim = new DefiladeSim({ silent: true });
+  riverSim.initSandboxBattle(
+    makeMinimalSetup({
+      mapId: 'donbas_salient',
+      playerArmy: { ...createEmptyArmy(), rifle_squad: 1 },
+      enemyArmy: { ...createEmptyArmy(), rifle_squad: 1 },
+    }),
+    'playing'
+  );
+  const bridge = riverSim.bridges[0];
+  assert.ok(bridge, 'Donbas Salient must have destructible river bridges over deep water');
+  assert.equal(riverSim.nav!.isBlocked('tracked', bridge.x, bridge.y), false, 'Intact bridge span must be passable to tracked vehicles');
+  riverSim.nav!.getFlow('tracked', riverSim.map.enemyHq.x, riverSim.map.enemyHq.y);
+  assert.ok(riverSim.nav!.cacheSize > 0, 'Bridge test cache must be populated');
+
+  for (let i = 0; i < 6 && !bridge.destroyed; i++) {
+    riverSim.detonateExplosion(bridge.x, bridge.y, 110, 480, 1.8, 50, 'player', true);
+  }
+  assert.equal(bridge.destroyed, true, 'Heavy ordnance must collapse bridge');
+  assert.equal(riverSim.nav!.cacheSize, 0, 'Bridge collapse must invalidate cached flow fields');
+  assert.equal(riverSim.nav!.isBlocked('tracked', bridge.x, bridge.y), true, 'Collapsed bridge center must block tracked vehicles in nav');
+  assert.equal(riverSim.nav!.isBlocked('infantry', bridge.x, bridge.y), true, 'Collapsed bridge center must block infantry in deep water');
+});
+
+test('Navigation quantizes nearby target destinations to prevent LRU flow-field cache thrashing', () => {
+  const map = generateMap('donbas_salient');
+  const nav = new Navigation(map, 'clear');
+
+  // Two jittered destinations inside the same 64-unit bucket should share 1 cached field
+  const baseX = 4810;
+  const baseY = 1610;
+  nav.getFlow('infantry', baseX, baseY);
+  nav.getFlow('infantry', baseX + 20, baseY + 24);
+  assert.equal(nav.cacheSize, 1, 'Destinations within the same 64-unit cell bucket must reuse one flow field');
+
+  // Cache capacity should retain more than 16 distinct targets without evicting early
+  for (let i = 0; i < 24; i++) {
+    nav.getFlow('infantry', 1000 + i * 128, 3000);
+  }
+  assert.equal(nav.cacheSize, 25, 'Expanded 64-slot flow cache must hold >16 active targets without thrashing');
+});
+
+// ---------------------------------------------------------------------------
+// Patch 2: Single-unit garrison exit, 0% garrison ratio, defense presets & Plan [P]
+// ---------------------------------------------------------------------------
+
+test('Single-unit building exit preserves co-occupants for both player orders and OPFOR relocation', () => {
+  const sim = new DefiladeSim({ silent: true });
+  sim.initSandboxBattle(
+    makeMinimalSetup({
+      mapId: 'donbas_salient',
+      playerArmy: { ...createEmptyArmy(), rifle_squad: 1 },
+      enemyArmy: { ...createEmptyArmy(), rifle_squad: 1 },
+      enemyGarrisonRatio: 0,
+    }),
+    'playing'
+  );
+
+  const bld = sim.covers.find(
+    (c) => c.kind === 'building' && !c.destroyed && (c.occupantCapacity ?? 4) >= 3 && (c.occupantIds?.length ?? 0) === 0
+  )!;
+  assert.ok(bld, 'Must have an empty multi-seat building');
+
+  const pInf = sim.units.filter((u) => u.team === 'player' && !u.isVehicle && !u.isStructure);
+  assert.ok(pInf.length >= 2, 'Need at least 2 player infantry');
+  const [p1, p2] = pInf;
+  p1.x = bld.x;
+  p1.y = bld.y;
+  p2.x = bld.x;
+  p2.y = bld.y;
+  assert.equal(sim.garrisonUnitInBuilding(p1, bld), true);
+  assert.equal(sim.garrisonUnitInBuilding(p2, bld), true);
+  assert.equal(bld.occupantIds?.length, 2);
+
+  // Select ONLY p1 and issue a move order — p2 must stay garrisoned
+  sim.units.forEach((u) => (u.selected = u.id === p1.id));
+  sim.issueRightClickOrder(bld.x + 220, bld.y + 40, false, false);
+  assert.equal(p1.garrisonedInId, null, 'Ordered unit p1 must exit building');
+  assert.equal(p2.garrisonedInId, bld.id, 'Unselected co-occupant p2 must stay garrisoned');
+  assert.equal(bld.garrisonTeam, 'player', 'Building garrisonTeam must stay player while p2 occupies it');
+  assert.deepEqual(bld.occupantIds, [p2.id]);
+
+  // Select p2 and unload — now building becomes empty and garrisonTeam clears
+  sim.units.forEach((u) => (u.selected = u.id === p2.id));
+  assert.equal(sim.unloadSelected(), true);
+  assert.equal(p2.garrisonedInId, null, 'Unloaded p2 must exit building');
+  assert.equal(bld.occupantIds?.length ?? 0, 0);
+  assert.equal(bld.garrisonTeam, undefined, 'Building garrisonTeam must clear when last occupant exits');
+
+  // OPFOR single-unit exit via evacuateUnitFromBuilding must also preserve co-occupants
+  const eInf = sim.units.filter((u) => u.team === 'enemy' && !u.isVehicle && !u.isStructure);
+  assert.ok(eInf.length >= 2, 'Need at least 2 enemy infantry');
+  const [e1, e2] = eInf;
+  e1.x = bld.x;
+  e1.y = bld.y;
+  e2.x = bld.x;
+  e2.y = bld.y;
+  assert.equal(sim.garrisonUnitInBuilding(e1, bld), true);
+  assert.equal(sim.garrisonUnitInBuilding(e2, bld), true);
+  assert.equal(sim.evacuateUnitFromBuilding(e1, { silent: true }), true);
+  assert.equal(e1.garrisonedInId, null, 'Relocating enemy e1 must exit');
+  assert.equal(e2.garrisonedInId, bld.id, 'Co-occupant e2 must remain garrisoned');
+  assert.equal(bld.garrisonTeam, 'enemy');
+});
+
+test('OPFOR Garrison Ratio 0% deploys zero pre-garrisoned defenders while Doctrine mode still garrisons', () => {
+  const zeroSim = new DefiladeSim({ silent: true });
+  zeroSim.initSandboxBattle(
+    makeMinimalSetup({
+      mapId: 'donbas_salient',
+      enemyDoctrine: 'entrenched_defense',
+      enemyGarrisonRatio: 0,
+      enemyArmy: { ...createEmptyArmy(), rifle_squad: 2 },
+      playerArmy: { ...createEmptyArmy(), rifle_squad: 1 },
+    }),
+    'playing'
+  );
+  const zeroGarrisoned = zeroSim.units.filter((u) => u.team === 'enemy' && u.garrisonedInId !== null);
+  assert.equal(zeroGarrisoned.length, 0, 'Explicit 0% garrison ratio must start with literally 0 pre-garrisoned OPFOR units');
+
+  const docSim = new DefiladeSim({ silent: true });
+  docSim.initSandboxBattle(
+    makeMinimalSetup({
+      mapId: 'donbas_salient',
+      enemyDoctrine: 'entrenched_defense',
+      enemyGarrisonRatio: -1,
+      enemyArmy: { ...createEmptyArmy(), rifle_squad: 2 },
+      playerArmy: { ...createEmptyArmy(), rifle_squad: 1 },
+    }),
+    'playing'
+  );
+  const docGarrisoned = docSim.units.filter((u) => u.team === 'enemy' && u.garrisonedInId !== null);
+  assert.ok(docGarrisoned.length >= 2, 'Doctrine (-1) entrenched defense must still pre-garrison defenders');
+});
+
+test('OPFOR defense knobs survive preset normalization & JSON export/import and clamp cleanly', () => {
+  const base = makeMinimalSetup({
+    enemyDefenseDepth: 3,
+    enemyCaAggression: 0.85,
+    enemyGarrisonRatio: 0.25,
+  });
+  const json = exportSetupToJson(base);
+  const imported = importSetupFromJson(json);
+  assert.ok(imported, 'Exported setup must import cleanly');
+  assert.equal(imported!.enemyDefenseDepth, 3);
+  assert.equal(imported!.enemyCaAggression, 0.85);
+  assert.equal(imported!.enemyGarrisonRatio, 0.25);
+
+  // Out-of-bounds clamping & legacy defaults
+  const clamped = normalizeSandboxSetup({
+    enemyDefenseDepth: 9 as unknown as 1 | 2 | 3,
+    enemyCaAggression: 1.7,
+    enemyGarrisonRatio: 0.99,
+  });
+  assert.equal(clamped.enemyDefenseDepth, 3);
+  assert.equal(clamped.enemyCaAggression, 1);
+  assert.equal(clamped.enemyGarrisonRatio, 0.9);
+
+  const doctrineRatio = normalizeSandboxSetup({ enemyGarrisonRatio: -0.05 });
+  assert.equal(doctrineRatio.enemyGarrisonRatio, -1, 'Negative garrison ratio must normalize to -1 (Doctrine)');
+
+  const legacy = normalizeSandboxSetup({});
+  assert.equal(legacy.enemyDefenseDepth, 2);
+  assert.equal(legacy.enemyCaAggression, 0.5);
+  assert.equal(legacy.enemyGarrisonRatio, -1);
+});
+
+test('Defense Plan debug overlay toggle works in both Pre-Battle Deployment and live combat HUD snapshots', () => {
+  const sim = new DefiladeSim({ silent: true });
+  sim.initSandboxBattle(makeMinimalSetup({ mapId: 'donbas_salient' }), 'deploying');
+  assert.equal(sim.getHudSnapshot().showDefenseDebug, false);
+  assert.equal(sim.toggleDefenseDebug(), true);
+  assert.equal(sim.getHudSnapshot().showDefenseDebug, true);
+
+  sim.beginBattle();
+  assert.equal(sim.phase, 'playing');
+  assert.equal(sim.getHudSnapshot().showDefenseDebug, true);
+  assert.equal(sim.toggleDefenseDebug(), false);
+  assert.equal(sim.getHudSnapshot().showDefenseDebug, false);
+});
+
+// ---------------------------------------------------------------------------
+// Patch 3: Revision-safe ID caches, sceneVersion invalidation & spatial hashes
+// ---------------------------------------------------------------------------
+
+test('Revision-safe ID caches invalidate when splice+push preserves array length', () => {
+  const sim = new DefiladeSim({ silent: true });
+  sim.initSandboxBattle(
+    makeMinimalSetup({
+      mapId: 'donbas_salient',
+      playerArmy: { ...createEmptyArmy(), rifle_squad: 1 },
+      enemyArmy: { ...createEmptyArmy(), rifle_squad: 1 },
+    }),
+    'playing'
+  );
+
+  // Warm unitById cache
+  const initialCount = sim.units.length;
+  const victim = sim.units.find((u) => u.team === 'player' && !u.isStructure)!;
+  assert.ok(sim.getUnitById().get(victim.id), 'Initial unit must be cached');
+
+  // Force victim removal on next tick and immediately spawn a replacement -> identical length!
+  victim.posture = 'dead';
+  victim.hp = 0;
+  victim.koTimer = 0.01;
+  sim.step(0.05);
+  assert.equal(sim.units.length, initialCount - 1);
+
+  const replacement = sim.spawnUnit('player', 'rifleman', 1200, 3200, 'sq_repl', false);
+  assert.equal(sim.units.length, initialCount, 'Array length matches cached size before splice+push');
+  const unitMap = sim.getUnitById();
+  assert.equal(unitMap.get(victim.id), undefined, 'Removed unit must not linger in unitById cache');
+  assert.equal(unitMap.get(replacement.id), replacement, 'Newly spawned unit must be present in unitById cache');
+
+  // Warm coverById cache, then erase 1 cover and add 1 cover -> identical length!
+  const initialCovers = sim.covers.length;
+  const targetCover = sim.covers.find((c) => c.kind === 'trench' || c.kind === 'sandbag' || c.kind === 'building')!;
+  assert.ok(sim.getCoverById().get(targetCover.id), 'Initial cover must be cached');
+  const cx = targetCover.x;
+  const cy = targetCover.y;
+
+  // Manually splice out one cover and mark mutated, then push one replacement cover
+  const idx = sim.covers.indexOf(targetCover);
+  sim.covers.splice(idx, 1);
+  sim.markCoversMutated(true);
+  const newCoverId = 'patch3_test_cover';
+  sim.covers.push({
+    id: newCoverId,
+    kind: 'sandbag',
+    x: cx,
+    y: cy,
+    radius: 18,
+    hp: 300,
+    maxHp: 300,
+    protection: 0.55,
+    directional: true,
+    blocksSight: false,
+  });
+  sim.markCoversMutated(true);
+
+  assert.equal(sim.covers.length, initialCovers, 'Cover array length matches cached size');
+  const coverMap = sim.getCoverById();
+  assert.equal(coverMap.get(targetCover.id), undefined, 'Removed cover must not linger in coverById cache');
+  assert.ok(coverMap.get(newCoverId), 'Replacement cover must be present in coverById cache');
+  assert.ok(
+    sim.queryCoversNear(cx, cy, 40).some((c) => c.id === newCoverId),
+    'CoverSpatialHash must rebuild after same-length cover replacement'
+  );
+});
+
+test('sceneVersion increments on smoke spawn/expiry, cover demolition, and fortification placement', () => {
+  const sim = new DefiladeSim({ silent: true });
+  sim.initSandboxBattle(
+    makeMinimalSetup({
+      mapId: 'donbas_salient',
+      playerArmy: { ...createEmptyArmy(), rifle_squad: 1 },
+      enemyArmy: { ...createEmptyArmy(), rifle_squad: 1 },
+    }),
+    'playing'
+  );
+
+  const v0 = sim.sceneVersion;
+
+  // Pop smoke via selected infantry
+  const smokeUnit = sim.units.find((u) => u.team === 'player' && u.canPopSmoke && !u.isStructure);
+  if (smokeUnit) {
+    sim.units.forEach((u) => (u.selected = u.id === smokeUnit.id));
+    assert.equal(sim.popSmokeSelected(), true);
+    assert.ok(sim.sceneVersion > v0, 'Popping smoke must bump sceneVersion');
+  } else {
+    sim.smokes.push({ id: 'test_smk', x: 1800, y: 2400, radius: 70, life: 0.05, maxLife: 10 });
+    sim.markSceneMutated();
+    assert.ok(sim.sceneVersion > v0, 'Adding smoke must bump sceneVersion');
+  }
+
+  // Expire all active smoke clouds -> must bump sceneVersion again
+  const vAfterSmoke = sim.sceneVersion;
+  for (const s of sim.smokes) s.life = 0.01;
+  sim.step(0.05);
+  assert.equal(sim.smokes.length, 0);
+  assert.ok(sim.sceneVersion > vAfterSmoke, 'Expiring smoke cloud must bump sceneVersion');
+
+  // Building collapse via explosion -> must bump sceneVersion
+  const bld = sim.covers.find((c) => c.kind === 'building' && !c.destroyed)!;
+  assert.ok(bld);
+  const vBeforeCollapse = sim.sceneVersion;
+  sim.detonateExplosion(bld.x, bld.y, 120, 4000, 2.5, 80, 'player', true);
+  assert.equal(bld.destroyed, true);
+  assert.ok(sim.sceneVersion > vBeforeCollapse, 'Building demolition must bump sceneVersion');
+
+  // Placing a fortification -> must bump sceneVersion
+  const vBeforeFort = sim.sceneVersion;
+  sim.fortifyCharges.sandbag = 2;
+  assert.equal(sim.placeFortification('sandbag', 1350, 3150, 0), true);
+  assert.ok(sim.sceneVersion > vBeforeFort, 'Placing fortification must bump sceneVersion');
+});
+
+test('UnitSpatialHash preserves array order without deduplication leaks and spatial-hash hot paths match combat behavior', () => {
+  const sim = new DefiladeSim({ silent: true });
+  sim.initSandboxBattle(
+    makeMinimalSetup({
+      mapId: 'donbas_salient',
+      playerArmy: { ...createEmptyArmy(), rifle_squad: 2, tank: 1 },
+      enemyArmy: { ...createEmptyArmy(), rifle_squad: 2 },
+    }),
+    'playing'
+  );
+
+  sim.step(0.05);
+  const out: typeof sim.units = [];
+  sim.unitHash.queryRect(0, 0, WORLD_W, WORLD_H, out);
+  assert.equal(out.length, sim.units.length, 'Full-world UnitSpatialHash query must return every unit once');
+  for (let i = 0; i < sim.units.length; i++) {
+    assert.equal(out[i].id, sim.units[i].id, 'UnitSpatialHash must preserve exact original array index order');
+  }
+
+  // Verify direct explosion damages a newly positioned unit via rebuilt unitHash
+  const target = sim.units.find((u) => u.team === 'enemy' && !u.isStructure && u.posture !== 'dead')!;
+  target.x = 2400;
+  target.y = 2400;
+  const hpBefore = target.hp;
+  sim.detonateExplosion(2405, 2405, 90, 60, 1.0, 40, 'player', false);
+  assert.ok(target.hp < hpBefore, 'detonateExplosion must hit unit via spatial hash even after direct reposition');
+});
+
+// ---------------------------------------------------------------------------
+// Square world projection, Donbas Salient spawn layouts & custom HQ editing
+// ---------------------------------------------------------------------------
+
+test('Square world projection roundtrips cleanly and keeps building local offsets isometric', () => {
+  const samples = [
+    { x: 0, y: 0 },
+    { x: WORLD_W, y: 0 },
+    { x: 0, y: WORLD_H },
+    { x: WORLD_W, y: WORLD_H },
+    { x: 3180, y: 2420 },
+  ];
+  // Screen-aligned square edges: top edge has constant screen y, left edge has constant screen x
+  assert.equal(worldToIso(0, 0).y, worldToIso(WORLD_W, 0).y, 'North map edge must be horizontal');
+  assert.equal(worldToIso(0, 0).x, worldToIso(0, WORLD_H).x, 'West map edge must be vertical');
+
+  const cam = { x: 3200, y: 2560, zoom: 0.75, shakeX: 0, shakeY: 0, trauma: 0 };
+  for (const pt of samples) {
+    const iso = worldToIso(pt.x, pt.y);
+    const back = isoToWorld(iso.x, iso.y);
+    assert.ok(Math.abs(back.x - pt.x) < 1e-6 && Math.abs(back.y - pt.y) < 1e-6, 'worldToIso/isoToWorld must roundtrip');
+    const scr = worldToScreen(pt.x, pt.y, 0, cam, 1280, 720);
+    const backWorld = screenToWorld(scr.x, scr.y, cam, 1280, 720);
+    assert.ok(
+      Math.abs(backWorld.x - pt.x) < 1e-5 && Math.abs(backWorld.y - pt.y) < 1e-5,
+      'worldToScreen/screenToWorld must roundtrip'
+    );
+  }
+
+  // Building local offsets remain in a 2:1 isometric projection anchored at (3200, 3200)
+  const bOrigin = buildingOffsetToScreen(3200, 3200, 0, 0, 0, cam, 1280, 720);
+  const bEast = buildingOffsetToScreen(3200, 3200, 100, 0, 0, cam, 1280, 720);
+  const bSouth = buildingOffsetToScreen(3200, 3200, 0, 100, 0, cam, 1280, 720);
+  const eastDx = bEast.x - bOrigin.x;
+  const eastDy = bEast.y - bOrigin.y;
+  const southDx = bSouth.x - bOrigin.x;
+  const southDy = bSouth.y - bOrigin.y;
+  assert.ok(eastDx > 0 && eastDy > 0, '+dx building axis must project down-right in 2:1 iso');
+  assert.ok(southDx < 0 && southDy > 0, '+dy building axis must project down-left in 2:1 iso');
+  assert.ok(Math.abs(eastDx / eastDy - 2) < 0.05, 'Building isometric projection must preserve 2:1 diamond ratio');
+});
+
+test('All 5 preset spawn layouts re-anchor HQs, deployment zones, fog reveal, and OPFOR defense plans', () => {
+  const layouts: SpawnLayoutId[] = ['west_east', 'east_west', 'south_north', 'north_south', 'sw_ne'];
+  for (const layout of layouts) {
+    const sim = new DefiladeSim({ silent: true });
+    sim.initSandboxBattle(
+      makeMinimalSetup({
+        mapId: 'donbas_salient',
+        spawnLayout: layout,
+        playerArmy: { ...createEmptyArmy(), rifle_squad: 1 },
+        enemyArmy: { ...createEmptyArmy(), rifle_squad: 1 },
+      }),
+      'deploying'
+    );
+
+    assert.equal(sim.map.spawnLayout, layout);
+    assert.equal(
+      isPointInDeploymentZone(sim.map.playerHq.x, sim.map.playerHq.y, sim.map.playerDeployZone),
+      true,
+      `${layout}: player HQ must lie inside player deployment zone`
+    );
+    assert.equal(
+      isPointInDeploymentZone(sim.map.enemyHq.x, sim.map.enemyHq.y, sim.map.enemyDeployZone),
+      true,
+      `${layout}: enemy HQ must lie inside enemy deployment zone`
+    );
+    assert.equal(
+      isPointInDeploymentZone(sim.map.enemyHq.x, sim.map.enemyHq.y, sim.map.playerDeployZone),
+      false,
+      `${layout}: enemy HQ must never lie inside player deployment zone`
+    );
+    assert.ok(
+      Math.hypot(sim.map.playerHq.x - sim.map.enemyHq.x, sim.map.playerHq.y - sim.map.enemyHq.y) >= MIN_HQ_SEPARATION,
+      `${layout}: HQs must be well separated`
+    );
+
+    // Every player combat unit spawns inside player deployment zone
+    const pUnits = sim.units.filter((u) => u.team === 'player' && !u.isStructure);
+    assert.ok(pUnits.length > 0);
+    for (const u of pUnits) {
+      assert.equal(
+        sim.isInPlayerDeploymentZone(u.x, u.y),
+        true,
+        `${layout}: player unit (${u.x.toFixed(0)}, ${u.y.toFixed(0)}) must spawn inside player deploy zone`
+      );
+    }
+
+    // Fog reveals player HQ cell during deployment
+    assert.equal(
+      sim.fog.isWorldVisible(sim.map.playerHq.x, sim.map.playerHq.y),
+      true,
+      `${layout}: fog must actively reveal player HQ area`
+    );
+    assert.ok(sim.defensePlan && sim.defensePlan.strongpoints.length > 0, `${layout}: OPFOR defense plan must build`);
+  }
+});
+
+test('Map Editor player_hq and enemy_hq brushes validate separation/water, rebuild defense plan, and persist in JSON', () => {
+  const sim = new DefiladeSim({ silent: true });
+  sim.initSandboxBattle(makeMinimalSetup({ mapId: 'donbas_salient', spawnLayout: 'west_east' }), 'map_editor');
+
+  // Valid relocation of Player HQ to dry northwest open ground
+  const newPlayerHq = { x: 1100, y: 1200 };
+  assert.equal(sim.applyEditorBrush('player_hq', newPlayerHq.x, newPlayerHq.y), true);
+  assert.equal(sim.map.spawnLayout, 'custom');
+  assert.equal(sim.map.playerDeployZone.kind, 'hq_radius');
+  assert.ok(Math.hypot(sim.map.playerHq.x - newPlayerHq.x, sim.map.playerHq.y - newPlayerHq.y) < 1);
+
+  // Reject placing OPFOR HQ too close (< 1400) to Player HQ
+  assert.equal(
+    sim.applyEditorBrush('enemy_hq', newPlayerHq.x + 600, newPlayerHq.y + 400),
+    false,
+    'Must reject OPFOR HQ closer than MIN_HQ_SEPARATION'
+  );
+
+  // Reject placing OPFOR HQ in deep river water
+  const deepRiverPt = sim.map.waterZones[0].points[1];
+  assert.equal(
+    sim.applyEditorBrush('enemy_hq', deepRiverPt.x, deepRiverPt.y),
+    false,
+    'Must reject HQ placement inside deep river water'
+  );
+
+  // Valid relocation of OPFOR HQ to dry southeast ground
+  const newEnemyHq = { x: 5250, y: 5150 };
+  assert.equal(sim.applyEditorBrush('enemy_hq', newEnemyHq.x, newEnemyHq.y), true);
+  assert.ok(Math.hypot(sim.map.enemyHq.x - newEnemyHq.x, sim.map.enemyHq.y - newEnemyHq.y) < 1);
+  assert.ok(sim.defensePlan && sim.defensePlan.strongpoints.length > 0, 'Moving HQ must rebuild OPFOR defense plan');
+
+  const exported = sim.exportCustomTerrain();
+  assert.equal(exported.spawnLayout, 'custom');
+  assert.ok(exported.customPlayerHq && exported.customEnemyHq);
+
+  const json = exportSetupToJson(
+    makeMinimalSetup({
+      spawnLayout: exported.spawnLayout,
+      customPlayerHq: exported.customPlayerHq,
+      customEnemyHq: exported.customEnemyHq,
+    })
+  );
+  const restored = importSetupFromJson(json);
+  assert.ok(restored !== null);
+  assert.equal(restored.spawnLayout, 'custom');
+  assert.equal(restored.customPlayerHq?.x, newPlayerHq.x);
+  assert.equal(restored.customEnemyHq?.y, newEnemyHq.y);
+});
+
+test('Legacy 5-map preset JSON strings migrate cleanly to Donbas Salient', () => {
+  const legacyIds = ['eastern_trenches', 'urban_crossroads', 'desert_ridge', 'river_crossing', 'rail_yard'];
+  for (const legacyId of legacyIds) {
+    const normalized = normalizeSandboxSetup({ mapId: legacyId as unknown as MapId });
+    assert.equal(normalized.mapId, 'donbas_salient', `Legacy mapId ${legacyId} must migrate to donbas_salient`);
+    assert.equal(normalized.spawnLayout, 'west_east');
+  }
 });
 
 

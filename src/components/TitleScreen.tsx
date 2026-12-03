@@ -14,13 +14,6 @@ interface TitleScreenProps {
 }
 
 const FACTION_LIST: FactionId[] = ['west', 'east', 'rebels'];
-const MAP_LIST: MapId[] = [
-  'eastern_trenches',
-  'urban_crossroads',
-  'desert_ridge',
-  'river_crossing',
-  'rail_yard',
-];
 
 export function TitleScreen({
   setup,
@@ -31,7 +24,7 @@ export function TitleScreen({
   onQuickDeploy,
 }: TitleScreenProps) {
   const activeFaction = FACTIONS[setup.playerFaction];
-  const activeMap = MAP_THEMES[setup.mapId];
+  const activeMap = MAP_THEMES[setup.mapId] ?? MAP_THEMES.donbas_salient;
   const defaultPreset = SCENARIO_PRESETS[0];
 
   return (
@@ -51,9 +44,8 @@ export function TitleScreen({
           <DefiladeEmblem className="w-[320px] sm:w-[380px] h-auto mb-3" />
 
           <p className="text-[14px] leading-relaxed text-[#d4d1c7] max-w-[44ch] mb-5 hud-text-stroke">
-            Fixed-force 6.4km modern tactical RTS sandbox. Compose custom armies, set OPFOR
-            frontline/reserve echelons, move infantry via road transports, and command across
-            tactical and NATO strategic zoom.
+            Fixed-force 6.4km modern tactical RTS sandbox. Compose custom armies, choose starting
+            directions or move HQs in the Map Editor, and command across tactical and NATO strategic zoom.
           </p>
 
           {/* Command Faction Selector */}
@@ -87,7 +79,7 @@ export function TitleScreen({
             <p className="text-xs text-[#b5b4aa] mt-1.5 leading-snug">{activeFaction.summary}</p>
           </div>
 
-          {/* Theater & Lighting Selector */}
+          {/* Flagship Theater & Lighting Selector */}
           <div className="mb-6">
             <div className="flex items-center justify-between mb-1.5">
               <span className="text-[11px] font-semibold tracking-[0.14em] text-[#a7a99f] uppercase">
@@ -101,7 +93,7 @@ export function TitleScreen({
                     role="radio"
                     aria-checked={setup.lighting === mode}
                     onClick={() => onSelectLighting(mode)}
-                    className={`px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider cursor-pointer ${
+                    className={`px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider cursor-pointer whitespace-nowrap ${
                       setup.lighting === mode
                         ? 'bg-[#e8a84c] text-[#111512]'
                         : 'bg-[#222824] text-[#aeb3a8] hover:text-[#efede4]'
@@ -112,33 +104,25 @@ export function TitleScreen({
                 ))}
               </div>
             </div>
-            <div className="grid grid-cols-5 gap-1.5" role="radiogroup" aria-label="Select Theater">
-              {MAP_LIST.map((mid) => {
-                const m = MAP_THEMES[mid];
-                const isSelected = mid === setup.mapId;
-                return (
-                  <button
-                    key={mid}
-                    type="button"
-                    role="radio"
-                    aria-checked={isSelected}
-                    onClick={() => onSelectMap(mid)}
-                    className={`px-2 py-2 text-left transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-[#e8a84c] ${
-                      isSelected ? 'tac-slot-active text-[#f7f4ea]' : 'tac-slot text-[#b9bbb1]'
-                    }`}
-                  >
-                    <div className="font-display text-[13px] font-bold tracking-wide leading-tight whitespace-nowrap truncate">
-                      {m.name.split(' ')[0]}
-                    </div>
-                    <div className="text-[9px] text-[#9a9e95] truncate">
-                      {m.name.split(' ')[1] || 'Theater'}
-                    </div>
-                  </button>
-                );
-              })}
-            </div>
+            <button
+              type="button"
+              onClick={() => onSelectMap('donbas_salient')}
+              className="w-full px-3 py-2.5 text-left tac-slot-active text-[#f7f4ea] cursor-pointer"
+            >
+              <div className="flex items-baseline justify-between gap-2">
+                <span className="font-display text-base font-bold tracking-[0.08em] uppercase">
+                  {activeMap.name}
+                </span>
+                <span className="font-mono text-[10px] tracking-[0.1em] uppercase text-[#e8a84c] tabular-nums whitespace-nowrap">
+                  6.4 × 6.4 KM SQUARE
+                </span>
+              </div>
+              <div className="text-xs text-[#b9bbb1] mt-0.5 leading-snug">
+                {activeMap.subtitle}
+              </div>
+            </button>
             <p className="text-xs text-[#a9aba1] mt-1.5">
-              {activeMap.subtitle} · Default force: {defaultPreset.name}
+              Default operation: {defaultPreset.name} · Starting areas configurable in Force Composer
             </p>
           </div>
 

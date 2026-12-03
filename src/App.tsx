@@ -70,6 +70,8 @@ const EDITOR_BRUSH_HOTKEYS: Record<string, MapEditorBrush> = {
   n: 'drone_net',
   g: 'rock_ridge',
   m: 'marsh',
+  p: 'player_hq',
+  o: 'enemy_hq',
   x: 'erase',
 };
 
@@ -113,19 +115,20 @@ function buildCreepingStages(start: Vec2, end: Vec2): Vec2[] {
 
 const MAX_ISO_X = worldToIso(WORLD_W, 0).x;
 const MAX_ISO_Y = worldToIso(WORLD_W, WORLD_H).y;
-const CAM_CLAMP_X = MAX_ISO_X * 0.94;
+const CAM_CLAMP_X_MIN = 180;
+const CAM_CLAMP_X_MAX = MAX_ISO_X - 180;
 const CAM_CLAMP_Y_MIN = 180;
 const CAM_CLAMP_Y_MAX = MAX_ISO_Y - 180;
-const MIN_ZOOM = 0.15;
+const MIN_ZOOM = 0.14;
 const MAX_ZOOM = 1.85;
-const STRATEGIC_ZOOM_LEVEL = 0.21;
+const STRATEGIC_ZOOM_LEVEL = 0.2;
 
 export default function App() {
   const simRef = useRef<DefiladeSim>(new DefiladeSim());
   const rendererRef = useRef<IsometricRenderer>(new IsometricRenderer());
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const cameraRef = useRef<CameraState>({
-    x: 0,
+    x: MAX_ISO_X * 0.5,
     y: MAX_ISO_Y * 0.5,
     zoom: 0.72,
     shakeX: 0,
@@ -305,12 +308,22 @@ export default function App() {
       clearDraftOverlays();
       simRef.current.initSandboxBattle(setup, targetPhase);
       rendererRef.current.resetTerrain();
+      const pHq = simRef.current.map.playerHq;
+      const eHq = simRef.current.map.enemyHq;
       if (targetPhase === 'deploying') {
-        centerCameraOnWorld(1860, 4540, 0.56);
+        centerCameraOnWorld(
+          pHq.x + (eHq.x - pHq.x) * 0.18,
+          pHq.y + (eHq.y - pHq.y) * 0.18,
+          0.56
+        );
       } else if (targetPhase === 'playing') {
-        centerCameraOnWorld(2280, 4120, 0.54);
+        centerCameraOnWorld(
+          pHq.x + (eHq.x - pHq.x) * 0.26,
+          pHq.y + (eHq.y - pHq.y) * 0.26,
+          0.54
+        );
       } else if (targetPhase === 'map_editor') {
-        centerCameraOnWorld(WORLD_W * 0.5, WORLD_H * 0.5, 0.22);
+        centerCameraOnWorld(WORLD_W * 0.5, WORLD_H * 0.5, 0.19);
       } else {
         centerCameraOnWorld(WORLD_W * 0.5, WORLD_H * 0.5, 0.72);
       }
@@ -396,6 +409,9 @@ export default function App() {
       customCovers: exported.customCovers,
       customMines: exported.customMines,
       customMarshes: exported.customMarshes,
+      spawnLayout: exported.spawnLayout,
+      customPlayerHq: exported.customPlayerHq,
+      customEnemyHq: exported.customEnemyHq,
     };
     setSandboxSetup(nextSetup);
     setupRef.current = nextSetup;
@@ -484,7 +500,14 @@ export default function App() {
         cam.zoom = clamp(saved.zoom, 0.52, MAX_ZOOM);
       } else {
         const hq = simRef.current.map.playerHq;
-        const iso = worldToIso(hq.x + 680, hq.y - 680);
+        const ehq = simRef.current.map.enemyHq;
+        const dx = ehq.x - hq.x;
+        const dy = ehq.y - hq.y;
+        const d = Math.hypot(dx, dy) || 1;
+        const iso = worldToIso(
+          clamp(hq.x + (dx / d) * 900, 320, WORLD_W - 320),
+          clamp(hq.y + (dy / d) * 900, 320, WORLD_H - 320)
+        );
         cam.x = iso.x;
         cam.y = iso.y;
         cam.zoom = 0.62;
@@ -556,6 +579,11 @@ export default function App() {
     syncHudImmediate();
   }, [syncHudImmediate]);
 
+  const handleToggleDefenseDebug = useCallback(() => {
+    simRef.current.toggleDefenseDebug();
+    syncHudImmediate();
+  }, [syncHudImmediate]);
+
   const handleRecallControlGroup = useCallback(
     (group: number) => {
       const center = simRef.current.recallControlGroup(group);
@@ -577,7 +605,11 @@ export default function App() {
 
   const handleCenterHq = useCallback(() => {
     const hq = simRef.current.map.playerHq;
-    centerCameraOnWorld(hq.x + 680, hq.y - 680);
+    const opp = simRef.current.map.enemyHq;
+    const dx = opp.x - hq.x;
+    const dy = opp.y - hq.y;
+    const len = Math.hypot(dx, dy) || 1;
+    centerCameraOnWorld(hq.x + (dx / len) * 420, hq.y + (dy / len) * 420);
   }, [centerCameraOnWorld]);
 
   const handleStartFortify = useCallback(
@@ -704,6 +736,7 @@ export default function App() {
     handleToggleMute,
     handleToggleTacticalPause,
     handleToggleLosOverlay,
+    handleToggleDefenseDebug,
     handleToggleStrategicZoom,
     handleRecallControlGroup,
     handleCenterHq,
@@ -726,6 +759,7 @@ export default function App() {
     handleToggleMute,
     handleToggleTacticalPause,
     handleToggleLosOverlay,
+    handleToggleDefenseDebug,
     handleToggleStrategicZoom,
     handleRecallControlGroup,
     handleCenterHq,
@@ -751,7 +785,15 @@ export default function App() {
     if (shouldAutostart()) {
       simRef.current.initSandboxBattle(setupRef.current, 'playing');
       rendererRef.current.resetTerrain();
-      const iso = worldToIso(2280, 4120);
+      const hq = simRef.current.map.playerHq;
+      const ehq = simRef.current.map.enemyHq;
+      const dx = ehq.x - hq.x;
+      const dy = ehq.y - hq.y;
+      const d = Math.hypot(dx, dy) || 1;
+      const iso = worldToIso(
+        clamp(hq.x + (dx / d) * 900, 320, WORLD_W - 320),
+        clamp(hq.y + (dy / d) * 900, 320, WORLD_H - 320)
+      );
       cameraRef.current.x = iso.x;
       cameraRef.current.y = iso.y;
       cameraRef.current.zoom = 0.54;
@@ -902,6 +944,8 @@ export default function App() {
         callbacksRef.current.handleToggleTacticalPause();
       } else if (key === 'v') {
         callbacksRef.current.handleToggleLosOverlay();
+      } else if (key === 'p') {
+        callbacksRef.current.handleToggleDefenseDebug();
       } else if (key === 'h') {
         callbacksRef.current.handleCenterHq();
       } else if (key === 'f') callbacksRef.current.handleSelectAll();
@@ -1015,7 +1059,7 @@ export default function App() {
         if (keys.has('s') || keys.has('arrowdown')) cam.y += panSpeed;
         if (keys.has('a') || keys.has('arrowleft')) cam.x -= panSpeed;
         if (keys.has('d') || keys.has('arrowright')) cam.x += panSpeed;
-        cam.x = clamp(cam.x, -CAM_CLAMP_X, CAM_CLAMP_X);
+        cam.x = clamp(cam.x, CAM_CLAMP_X_MIN, CAM_CLAMP_X_MAX);
         cam.y = clamp(cam.y, CAM_CLAMP_Y_MIN, CAM_CLAMP_Y_MAX);
       }
 
@@ -1040,7 +1084,8 @@ export default function App() {
         sim.phase === 'map_editor' ? editorBrushRef.current : null,
         polylinePreviewRef.current,
         creepingPreviewRef.current,
-        placementFacingRef.current
+        placementFacingRef.current,
+        sim.phase === 'map_editor' ? editorBuildingStyleRef.current : null
       );
 
       hudAccum += dt;
@@ -1157,7 +1202,13 @@ export default function App() {
           placementFacingRef.current,
           editorBuildingStyleRef.current
         );
-        if (!isRotatableType(brush) && brush !== 'building' && brush !== 'marsh') {
+        if (
+          !isRotatableType(brush) &&
+          brush !== 'building' &&
+          brush !== 'marsh' &&
+          brush !== 'player_hq' &&
+          brush !== 'enemy_hq'
+        ) {
           editorPaintDragRef.current = { active: true, lastWorld: world };
         }
         syncHudImmediate();
@@ -1258,7 +1309,7 @@ export default function App() {
       const dy = sy - middleDragRef.current.lastY;
       middleDragRef.current.lastX = sx;
       middleDragRef.current.lastY = sy;
-      cameraRef.current.x = clamp(cameraRef.current.x - dx / cameraRef.current.zoom, -CAM_CLAMP_X, CAM_CLAMP_X);
+      cameraRef.current.x = clamp(cameraRef.current.x - dx / cameraRef.current.zoom, CAM_CLAMP_X_MIN, CAM_CLAMP_X_MAX);
       cameraRef.current.y = clamp(cameraRef.current.y - dy / cameraRef.current.zoom, CAM_CLAMP_Y_MIN, CAM_CLAMP_Y_MAX);
       return;
     }
@@ -1458,7 +1509,7 @@ export default function App() {
       const isoX = (sx - w * 0.5) / prevZoom + cameraRef.current.x;
       const isoY = (sy - h * 0.5) / prevZoom + cameraRef.current.y;
       cameraRef.current.zoom = nextZoom;
-      cameraRef.current.x = clamp(isoX - (sx - w * 0.5) / nextZoom, -CAM_CLAMP_X, CAM_CLAMP_X);
+      cameraRef.current.x = clamp(isoX - (sx - w * 0.5) / nextZoom, CAM_CLAMP_X_MIN, CAM_CLAMP_X_MAX);
       cameraRef.current.y = clamp(isoY - (sy - h * 0.5) / nextZoom, CAM_CLAMP_Y_MIN, CAM_CLAMP_Y_MAX);
       const nextStrategic = nextZoom <= 0.36;
       setIsStrategicZoom((prev) => (prev === nextStrategic ? prev : nextStrategic));
@@ -1549,6 +1600,7 @@ export default function App() {
           onSelectAll={handleSelectAll}
           onSetTimeScale={handleSetTimeScale}
           onToggleLosOverlay={handleToggleLosOverlay}
+          onToggleDefenseDebug={handleToggleDefenseDebug}
           onRecallControlGroup={handleRecallControlGroup}
           onToggleShake={handleToggleShake}
           onToggleMute={handleToggleMute}

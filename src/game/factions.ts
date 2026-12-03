@@ -7,6 +7,7 @@ import type {
   MapId,
   SandboxSetup,
   SandboxUnitEntryId,
+  SpawnLayoutId,
   SupportPowerId,
   UnitKind,
   WeatherMode,
@@ -69,6 +70,7 @@ export interface ScenarioPreset {
   name: string;
   summary: string;
   mapId: MapId;
+  spawnLayout?: SpawnLayoutId;
   lighting: LightingMode;
   weather: WeatherMode;
   enemyDoctrine: EnemyDoctrine;
@@ -1658,9 +1660,10 @@ export function createDefaultCharges(): {
 export const SCENARIO_PRESETS: ScenarioPreset[] = [
   {
     id: 'trench_warfare',
-    name: 'Combined Arms Front',
-    summary: 'Balanced mechanized infantry, sappers, snipers, heavy weapons, EW & mortar logistics.',
-    mapId: 'eastern_trenches',
+    name: 'Donbas Salient: Combined Arms',
+    summary: 'West-to-East mechanized push across patchwork fields, Bakhmutka town blocks & trench lines.',
+    mapId: 'donbas_salient',
+    spawnLayout: 'west_east',
     lighting: 'day',
     weather: 'clear',
     enemyDoctrine: 'balanced',
@@ -1745,9 +1748,10 @@ export const SCENARIO_PRESETS: ScenarioPreset[] = [
   },
   {
     id: 'river_bridgehead',
-    name: 'River Bridgehead',
-    summary: 'Storm twin destructible bridges in driving rain & mud with Rangers, sappers, APS tanks & creeping barrages.',
-    mapId: 'river_crossing',
+    name: 'Bakhmutka Bridgehead',
+    summary: 'Assault across the Bakhmutka River bridges & shallows from the East in driving rain and mud.',
+    mapId: 'donbas_salient',
+    spawnLayout: 'east_west',
     lighting: 'day',
     weather: 'rain_mud',
     enemyDoctrine: 'entrenched_defense',
@@ -1829,9 +1833,10 @@ export const SCENARIO_PRESETS: ScenarioPreset[] = [
   },
   {
     id: 'rail_yard_ambush',
-    name: 'Rail Yard Ambush',
-    summary: 'Tight boxcar sightlines under crosswind smoke drift against Rebel ambush cells & drone swarms.',
-    mapId: 'rail_yard',
+    name: 'AZOM Freight Yard Sweep',
+    summary: 'South-to-North urban & freight-yard clearance under crosswind smoke against ambush cells.',
+    mapId: 'donbas_salient',
+    spawnLayout: 'south_north',
     lighting: 'day',
     weather: 'crosswind',
     enemyDoctrine: 'flanking_ambush',
@@ -1900,9 +1905,10 @@ export const SCENARIO_PRESETS: ScenarioPreset[] = [
   },
   {
     id: 'mechanized_assault',
-    name: 'Mechanized Breakthrough',
-    summary: 'APS/ERA armor & Javelin/APC spearhead punching through dragon teeth, pillboxes & mine belts.',
-    mapId: 'desert_ridge',
+    name: 'Steppe Armor Breakthrough',
+    summary: 'North-to-South armored spearhead punching through dragon teeth, shelterbelts & river crossings.',
+    mapId: 'donbas_salient',
+    spawnLayout: 'north_south',
     lighting: 'day',
     weather: 'clear',
     enemyDoctrine: 'mechanized_push',
@@ -1974,8 +1980,9 @@ export const SCENARIO_PRESETS: ScenarioPreset[] = [
   {
     id: 'drone_mortar_siege',
     name: 'Drone & Artillery Siege',
-    summary: 'Asymmetric EW, fiber-optic FPVs, Airburst/Cluster barrages & heavy mortar logistics.',
-    mapId: 'eastern_trenches',
+    summary: 'SW-to-NE attritional duel in dense fog with EW, fiber-optic FPVs, mortars & layered trenches.',
+    mapId: 'donbas_salient',
+    spawnLayout: 'sw_ne',
     lighting: 'day',
     weather: 'dense_fog',
     enemyDoctrine: 'entrenched_defense',
@@ -2045,9 +2052,10 @@ export const SCENARIO_PRESETS: ScenarioPreset[] = [
   },
   {
     id: 'night_urban_raid',
-    name: 'Night Urban Clearance',
-    summary: 'Nocturnal house-to-house battle with Rebel ambush cells, Drone-Hunters & illumination flares.',
-    mapId: 'urban_crossroads',
+    name: 'Night Town Clearance',
+    summary: 'Nocturnal block-by-block raid through the town core with ambush cells, flares & drones.',
+    mapId: 'donbas_salient',
+    spawnLayout: 'west_east',
     lighting: 'night',
     weather: 'clear',
     enemyDoctrine: 'flanking_ambush',
@@ -2120,11 +2128,15 @@ export function buildSandboxSetupFromPreset(presetId = 'trench_warfare'): Sandbo
   const defaults = createDefaultCharges();
   return {
     mapId: preset.mapId,
+    spawnLayout: preset.spawnLayout ?? 'west_east',
     lighting: preset.lighting,
     weather: preset.weather,
     enemyDoctrine: preset.enemyDoctrine,
     enemyPosture: preset.enemyPosture,
     enemyReserveRatio: preset.enemyReserveRatio,
+    enemyDefenseDepth: 2,
+    enemyCaAggression: 0.5,
+    enemyGarrisonRatio: -1,
     playerFaction: preset.playerFaction,
     enemyFaction: preset.enemyFaction,
     playerArmy: { ...createEmptyArmy(), ...preset.playerArmy },

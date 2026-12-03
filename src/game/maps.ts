@@ -1,9 +1,12 @@
 import { createBuildingCoverSpec } from './buildings';
+import { clamp, pointToSegment } from './iso';
 import type {
+  AgriculturalField,
   BridgeSpan,
   BuildingStyle,
   CoverObject,
   CustomMineSeed,
+  DeploymentZone,
   ElevationHill,
   ForestZone,
   MapId,
@@ -11,6 +14,9 @@ import type {
   RailTrack,
   RiverIsland,
   Sector,
+  ShellScarZone,
+  SpawnLayoutId,
+  UrbanPlaza,
   Vec2,
   WaterZone,
 } from './types';
@@ -39,12 +45,61 @@ export interface MapTheme {
   ambientSky: string;
 }
 
+export interface SpawnLayoutOption {
+  id: Exclude<SpawnLayoutId, 'custom'>;
+  label: string;
+  shortLabel: string;
+  description: string;
+}
+
+export const SPAWN_LAYOUT_OPTIONS: SpawnLayoutOption[] = [
+  {
+    id: 'west_east',
+    label: 'West → East',
+    shortLabel: 'W → E',
+    description: 'Advance from Western farmland & urban core across the river into the industrial trench belt',
+  },
+  {
+    id: 'east_west',
+    label: 'East → West',
+    shortLabel: 'E → W',
+    description: 'Attack westward from the Eastern trench ridges across the bridges into town',
+  },
+  {
+    id: 'south_north',
+    label: 'South → North',
+    shortLabel: 'S → N',
+    description: 'Drive northward up both riverbanks simultaneously toward M-03 & the rail yards',
+  },
+  {
+    id: 'north_south',
+    label: 'North → South',
+    shortLabel: 'N → S',
+    description: 'Push southward from the northern highway & industrial quarter onto Monastery Ridge',
+  },
+  {
+    id: 'sw_ne',
+    label: 'SW → NE',
+    shortLabel: 'SW → NE',
+    description: 'Diagonal pincer from the southwest suburbs across Central Square to NE Command Heights',
+  },
+];
+
+export interface MapSpawnConfig {
+  spawnLayout?: SpawnLayoutId;
+  customPlayerHq?: Vec2;
+  customEnemyHq?: Vec2;
+}
+
 export interface MapData {
   theme: MapTheme;
   width: number;
   height: number;
+  spawnLayout: SpawnLayoutId;
   playerHq: Vec2;
   enemyHq: Vec2;
+  playerDeployZone: DeploymentZone;
+  enemyDeployZone: DeploymentZone;
   sectors: Sector[];
   covers: CoverObject[];
   roads: MapRoad[];
@@ -56,137 +111,419 @@ export interface MapData {
   hills: ElevationHill[];
   marshes: MarshZone[];
   riverIslands: RiverIsland[];
+  agriculturalFields: AgriculturalField[];
+  urbanPlazas: UrbanPlaza[];
+  shellScarZones: ShellScarZone[];
+  /** Per-map OPFOR operational frontline lane anchors (5 lanes) */
+  opforFrontlineLanes: Vec2[];
+  /** Per-map rear staging hubs for OPFOR's uncommitted mobile reserve */
+  opforReserveHubs: Vec2[];
 }
 
 export const WORLD_W = 6400;
 export const WORLD_H = 6400;
+export const DEPLOY_EDGE_DEPTH = 1380;
 export const DEPLOY_DIAG_THRESHOLD = 1120;
+export const MIN_HQ_SEPARATION = 1400;
+
+export const MAP_IDS: MapId[] = ['donbas_salient'];
 
 export const MAP_THEMES: Record<MapId, MapTheme> = {
-  eastern_trenches: {
-    id: 'eastern_trenches',
-    name: 'EASTERN TRENCHES',
-    subtitle: '6.4km mudfields, zig-zag dugouts & wide open killing fields',
-    groundBase: '#4d4a40',
-    groundPatchA: '#5f5b4d',
-    groundPatchB: '#3c3a32',
-    frostTint: 'rgba(218, 224, 226, 0.16)',
-    roadColor: '#474642',
-    roadBorder: '#302f2b',
-    trenchDirt: '#27221b',
-    trenchEdge: '#5b5040',
-    treeFoliageA: '#3d4c39',
-    treeFoliageB: '#2d3a2c',
-    buildingWall: '#6f6c62',
-    buildingRoof: '#4d4d49',
-    ambientSky: '#151918',
-  },
-  urban_crossroads: {
-    id: 'urban_crossroads',
-    name: 'URBAN CROSSROADS',
-    subtitle: '6.4km shattered districts, fortified basements & highway boulevards',
-    groundBase: '#4b4c49',
-    groundPatchA: '#5b5b56',
-    groundPatchB: '#3a3b39',
-    frostTint: null,
-    roadColor: '#36383a',
-    roadBorder: '#575a5c',
-    trenchDirt: '#2c2824',
-    trenchEdge: '#665e54',
-    treeFoliageA: '#46543d',
-    treeFoliageB: '#35402f',
-    buildingWall: '#7e7a71',
-    buildingRoof: '#52514d',
-    ambientSky: '#141618',
-  },
-  desert_ridge: {
-    id: 'desert_ridge',
-    name: 'DESERT RIDGE',
-    subtitle: '6.4km arid plains, dug-in revetments & long armored highway corridors',
-    groundBase: '#9a845d',
-    groundPatchA: '#ad966c',
-    groundPatchB: '#836f4d',
-    frostTint: null,
-    roadColor: '#7a684a',
-    roadBorder: '#605139',
-    trenchDirt: '#54432d',
-    trenchEdge: '#b69f73',
-    treeFoliageA: '#5c6b42',
-    treeFoliageB: '#475534',
-    buildingWall: '#b59f79',
-    buildingRoof: '#8a7656',
-    ambientSky: '#1e1913',
-  },
-  river_crossing: {
-    id: 'river_crossing',
-    name: 'RIVER CROSSING',
-    subtitle: '6.4km river valley, twin destructible bridges & southern infantry ford',
-    groundBase: '#464d3e',
-    groundPatchA: '#565e4b',
-    groundPatchB: '#363c30',
-    frostTint: null,
-    roadColor: '#454745',
-    roadBorder: '#2e312e',
-    trenchDirt: '#29241d',
-    trenchEdge: '#5c5243',
-    treeFoliageA: '#364b35',
-    treeFoliageB: '#263826',
-    buildingWall: '#6d7068',
-    buildingRoof: '#4a4e49',
-    ambientSky: '#12181a',
-  },
-  rail_yard: {
-    id: 'rail_yard',
-    name: 'RAIL YARD',
-    subtitle: '6.4km freight sidings, steel boxcars & flanked rail approaches',
-    groundBase: '#484744',
-    groundPatchA: '#56544f',
-    groundPatchB: '#383735',
-    frostTint: null,
-    roadColor: '#3a3c3e',
-    roadBorder: '#575856',
-    trenchDirt: '#2c2722',
-    trenchEdge: '#685e51',
-    treeFoliageA: '#434e3a',
-    treeFoliageB: '#323c2c',
-    buildingWall: '#746c63',
-    buildingRoof: '#4e4842',
-    ambientSky: '#161515',
+  donbas_salient: {
+    id: 'donbas_salient',
+    name: 'DONBAS SALIENT',
+    subtitle: '6.4km square · Bakhmut-inspired urban core, river bridges, shelterbelts & layered trenches',
+    groundBase: '#474338',
+    groundPatchA: '#585445',
+    groundPatchB: '#38342c',
+    frostTint: 'rgba(214, 222, 224, 0.14)',
+    roadColor: '#393b3d',
+    roadBorder: '#282928',
+    trenchDirt: '#27211a',
+    trenchEdge: '#5d5140',
+    treeFoliageA: '#394a36',
+    treeFoliageB: '#293828',
+    buildingWall: '#767268',
+    buildingRoof: '#4e504c',
+    ambientSky: '#141817',
   },
 };
 
-function seededRandom(seed: number): () => number {
-  let s = seed % 2147483647;
-  if (s <= 0) s += 2147483646;
-  return () => {
-    s = (s * 16807) % 2147483647;
-    return (s - 1) / 2147483646;
-  };
+export const DEFAULT_OPFOR_FRONTLINE_LANES: Vec2[] = [
+  { x: 4320, y: 1020 },
+  { x: 4220, y: 2050 },
+  { x: 4160, y: 3140 },
+  { x: 4340, y: 4180 },
+  { x: 4520, y: 5200 },
+];
+
+export const DEFAULT_OPFOR_RESERVE_HUBS: Vec2[] = [
+  { x: 5420, y: 3120 },
+  { x: 5360, y: 1580 },
+  { x: 5440, y: 4680 },
+];
+
+export function getOpforFrontlineLanes(
+  _mapId: MapId,
+  spawnLayout: SpawnLayoutId = 'west_east',
+  playerHq?: Vec2,
+  enemyHq?: Vec2
+): Vec2[] {
+  return resolveSpawnLayout(spawnLayout, playerHq, enemyHq).opforFrontlineLanes;
+}
+
+export function getOpforReserveHubs(
+  _mapId: MapId,
+  spawnLayout: SpawnLayoutId = 'west_east',
+  playerHq?: Vec2,
+  enemyHq?: Vec2
+): Vec2[] {
+  return resolveSpawnLayout(spawnLayout, playerHq, enemyHq).opforReserveHubs;
+}
+
+export function isPointInDeploymentZone(
+  x: number,
+  y: number,
+  zone: DeploymentZone,
+  margin = 80
+): boolean {
+  if (x < margin || x > WORLD_W - margin || y < margin || y > WORLD_H - margin) {
+    return false;
+  }
+  switch (zone.kind) {
+    case 'edge_west':
+      return x <= zone.depth;
+    case 'edge_east':
+      return x >= WORLD_W - zone.depth;
+    case 'edge_north':
+      return y <= zone.depth;
+    case 'edge_south':
+      return y >= WORLD_H - zone.depth;
+    case 'corner_sw':
+      return y - x >= zone.depth;
+    case 'corner_ne':
+      return x - y >= zone.depth;
+    case 'hq_radius': {
+      const c = zone.center ?? { x: 640, y: 3200 };
+      return Math.hypot(x - c.x, y - c.y) <= zone.depth;
+    }
+  }
+}
+
+export function clampPointToDeploymentZone(
+  x: number,
+  y: number,
+  zone: DeploymentZone,
+  margin = 130
+): Vec2 {
+  let rx = clamp(x, margin, WORLD_W - margin);
+  let ry = clamp(y, margin, WORLD_H - margin);
+  switch (zone.kind) {
+    case 'edge_west':
+      rx = clamp(rx, margin, zone.depth - 40);
+      break;
+    case 'edge_east':
+      rx = clamp(rx, WORLD_W - zone.depth + 40, WORLD_W - margin);
+      break;
+    case 'edge_north':
+      ry = clamp(ry, margin, zone.depth - 40);
+      break;
+    case 'edge_south':
+      ry = clamp(ry, WORLD_H - zone.depth + 40, WORLD_H - margin);
+      break;
+    case 'corner_sw': {
+      const diff = ry - rx;
+      if (diff < zone.depth + 40) {
+        const shift = (zone.depth + 40 - diff) * 0.5;
+        rx = clamp(rx - shift, margin, WORLD_W - margin);
+        ry = clamp(ry + shift, margin, WORLD_H - margin);
+      }
+      break;
+    }
+    case 'corner_ne': {
+      const diff = rx - ry;
+      if (diff < zone.depth + 40) {
+        const shift = (zone.depth + 40 - diff) * 0.5;
+        rx = clamp(rx + shift, margin, WORLD_W - margin);
+        ry = clamp(ry - shift, margin, WORLD_H - margin);
+      }
+      break;
+    }
+    case 'hq_radius': {
+      const c = zone.center ?? { x: 640, y: 3200 };
+      const dx = rx - c.x;
+      const dy = ry - c.y;
+      const d = Math.hypot(dx, dy);
+      const maxR = Math.max(120, zone.depth - 40);
+      if (d > maxR && d > 1e-4) {
+        rx = clamp(c.x + (dx / d) * maxR, margin, WORLD_W - margin);
+        ry = clamp(c.y + (dy / d) * maxR, margin, WORLD_H - margin);
+      }
+      break;
+    }
+  }
+  return { x: rx, y: ry };
+}
+
+/**
+ * Returns ordered world-space vertices describing the deployment zone boundary
+ * for canvas tinting, perimeter stripes, and minimap overlays.
+ */
+export function getDeploymentZonePolygon(zone: DeploymentZone): Vec2[] {
+  const d = zone.depth;
+  switch (zone.kind) {
+    case 'edge_west':
+      return [
+        { x: 0, y: 0 },
+        { x: d, y: 0 },
+        { x: d, y: WORLD_H },
+        { x: 0, y: WORLD_H },
+      ];
+    case 'edge_east':
+      return [
+        { x: WORLD_W - d, y: 0 },
+        { x: WORLD_W, y: 0 },
+        { x: WORLD_W, y: WORLD_H },
+        { x: WORLD_W - d, y: WORLD_H },
+      ];
+    case 'edge_north':
+      return [
+        { x: 0, y: 0 },
+        { x: WORLD_W, y: 0 },
+        { x: WORLD_W, y: d },
+        { x: 0, y: d },
+      ];
+    case 'edge_south':
+      return [
+        { x: 0, y: WORLD_H - d },
+        { x: WORLD_W, y: WORLD_H - d },
+        { x: WORLD_W, y: WORLD_H },
+        { x: 0, y: WORLD_H },
+      ];
+    case 'corner_sw':
+      return [
+        { x: 0, y: d },
+        { x: WORLD_W - d, y: WORLD_H },
+        { x: 0, y: WORLD_H },
+      ];
+    case 'corner_ne':
+      return [
+        { x: d, y: 0 },
+        { x: WORLD_W, y: 0 },
+        { x: WORLD_W, y: WORLD_H - d },
+      ];
+    case 'hq_radius': {
+      const c = zone.center ?? { x: 640, y: 3200 };
+      const pts: Vec2[] = [];
+      const N = 24;
+      for (let i = 0; i < N; i++) {
+        const ang = (i / N) * Math.PI * 2;
+        pts.push({
+          x: clamp(c.x + Math.cos(ang) * d, 0, WORLD_W),
+          y: clamp(c.y + Math.sin(ang) * d, 0, WORLD_H),
+        });
+      }
+      return pts;
+    }
+  }
+}
+
+export interface ResolvedSpawnSetup {
+  spawnLayout: SpawnLayoutId;
+  playerHq: Vec2;
+  enemyHq: Vec2;
+  playerDeployZone: DeploymentZone;
+  enemyDeployZone: DeploymentZone;
+  opforFrontlineLanes: Vec2[];
+  opforReserveHubs: Vec2[];
+}
+
+function buildDynamicLanesFromHqs(playerHq: Vec2, enemyHq: Vec2): {
+  opforFrontlineLanes: Vec2[];
+  opforReserveHubs: Vec2[];
+} {
+  const dx = enemyHq.x - playerHq.x;
+  const dy = enemyHq.y - playerHq.y;
+  const len = Math.hypot(dx, dy) || 1;
+  const ux = dx / len;
+  const uy = dy / len;
+  const px = -uy;
+  const py = ux;
+
+  const frontCx = playerHq.x + dx * 0.62;
+  const frontCy = playerHq.y + dy * 0.62;
+  const laneOffsets = [-1750, -880, 0, 880, 1750];
+  const opforFrontlineLanes = laneOffsets.map((off) => ({
+    x: clamp(Math.round(frontCx + px * off), 340, WORLD_W - 340),
+    y: clamp(Math.round(frontCy + py * off), 340, WORLD_H - 340),
+  }));
+
+  const rearCx = enemyHq.x - ux * Math.min(680, len * 0.16);
+  const rearCy = enemyHq.y - uy * Math.min(680, len * 0.16);
+  const hubOffsets = [0, -960, 960];
+  const opforReserveHubs = hubOffsets.map((off) => ({
+    x: clamp(Math.round(rearCx + px * off), 320, WORLD_W - 320),
+    y: clamp(Math.round(rearCy + py * off), 320, WORLD_H - 320),
+  }));
+
+  return { opforFrontlineLanes, opforReserveHubs };
+}
+
+export function resolveSpawnLayout(
+  spawnLayout: SpawnLayoutId = 'west_east',
+  customPlayerHq?: Vec2,
+  customEnemyHq?: Vec2
+): ResolvedSpawnSetup {
+  if (spawnLayout === 'custom' || customPlayerHq || customEnemyHq) {
+    const pHq = customPlayerHq
+      ? { x: clamp(customPlayerHq.x, 260, WORLD_W - 260), y: clamp(customPlayerHq.y, 260, WORLD_H - 260) }
+      : { x: 540, y: 3140 };
+    const eHq = customEnemyHq
+      ? { x: clamp(customEnemyHq.x, 260, WORLD_W - 260), y: clamp(customEnemyHq.y, 260, WORLD_H - 260) }
+      : { x: 5860, y: 3140 };
+    const { opforFrontlineLanes, opforReserveHubs } = buildDynamicLanesFromHqs(pHq, eHq);
+    return {
+      spawnLayout: 'custom',
+      playerHq: pHq,
+      enemyHq: eHq,
+      playerDeployZone: { kind: 'hq_radius', depth: 1120, center: { ...pHq } },
+      enemyDeployZone: { kind: 'hq_radius', depth: 1120, center: { ...eHq } },
+      opforFrontlineLanes,
+      opforReserveHubs,
+    };
+  }
+
+  switch (spawnLayout) {
+    case 'east_west':
+      return {
+        spawnLayout: 'east_west',
+        playerHq: { x: 5840, y: 3140 },
+        enemyHq: { x: 560, y: 3140 },
+        playerDeployZone: { kind: 'edge_east', depth: DEPLOY_EDGE_DEPTH },
+        enemyDeployZone: { kind: 'edge_west', depth: DEPLOY_EDGE_DEPTH },
+        opforFrontlineLanes: [
+          { x: 2420, y: 1020 },
+          { x: 2620, y: 2050 },
+          { x: 2680, y: 3140 },
+          { x: 2560, y: 4160 },
+          { x: 2440, y: 5040 },
+        ],
+        opforReserveHubs: [
+          { x: 1180, y: 3140 },
+          { x: 1180, y: 1520 },
+          { x: 1220, y: 4720 },
+        ],
+      };
+
+    case 'south_north':
+      return {
+        spawnLayout: 'south_north',
+        playerHq: { x: 2620, y: 5840 },
+        enemyHq: { x: 3180, y: 540 },
+        playerDeployZone: { kind: 'edge_south', depth: DEPLOY_EDGE_DEPTH },
+        enemyDeployZone: { kind: 'edge_north', depth: DEPLOY_EDGE_DEPTH },
+        opforFrontlineLanes: [
+          { x: 1260, y: 2140 },
+          { x: 2280, y: 2020 },
+          { x: 3120, y: 2160 },
+          { x: 4380, y: 1960 },
+          { x: 5360, y: 2220 },
+        ],
+        opforReserveHubs: [
+          { x: 3140, y: 1020 },
+          { x: 1840, y: 1020 },
+          { x: 4680, y: 980 },
+        ],
+      };
+
+    case 'north_south':
+      return {
+        spawnLayout: 'north_south',
+        playerHq: { x: 2620, y: 560 },
+        enemyHq: { x: 3180, y: 5840 },
+        playerDeployZone: { kind: 'edge_north', depth: DEPLOY_EDGE_DEPTH },
+        enemyDeployZone: { kind: 'edge_south', depth: DEPLOY_EDGE_DEPTH },
+        opforFrontlineLanes: [
+          { x: 1280, y: 4180 },
+          { x: 2340, y: 4120 },
+          { x: 3160, y: 4220 },
+          { x: 4360, y: 4160 },
+          { x: 5340, y: 4240 },
+        ],
+        opforReserveHubs: [
+          { x: 3140, y: 5160 },
+          { x: 1840, y: 5040 },
+          { x: 4780, y: 5120 },
+        ],
+      };
+
+    case 'sw_ne':
+      return {
+        spawnLayout: 'sw_ne',
+        playerHq: { x: 640, y: 5720 },
+        enemyHq: { x: 5740, y: 660 },
+        playerDeployZone: { kind: 'corner_sw', depth: DEPLOY_DIAG_THRESHOLD },
+        enemyDeployZone: { kind: 'corner_ne', depth: DEPLOY_DIAG_THRESHOLD },
+        opforFrontlineLanes: [
+          { x: 2560, y: 1320 },
+          { x: 3260, y: 2140 },
+          { x: 3980, y: 2940 },
+          { x: 4540, y: 3680 },
+          { x: 5220, y: 4340 },
+        ],
+        opforReserveHubs: [
+          { x: 5140, y: 1240 },
+          { x: 4580, y: 840 },
+          { x: 5520, y: 1840 },
+        ],
+      };
+
+    case 'west_east':
+    default:
+      return {
+        spawnLayout: 'west_east',
+        playerHq: { x: 560, y: 3140 },
+        enemyHq: { x: 5840, y: 3140 },
+        playerDeployZone: { kind: 'edge_west', depth: DEPLOY_EDGE_DEPTH },
+        enemyDeployZone: { kind: 'edge_east', depth: DEPLOY_EDGE_DEPTH },
+        opforFrontlineLanes: [...DEFAULT_OPFOR_FRONTLINE_LANES],
+        opforReserveHubs: [...DEFAULT_OPFOR_RESERVE_HUBS],
+      };
+  }
 }
 
 export function isPointOnIntactBridge(x: number, y: number, bridges: BridgeSpan[]): BridgeSpan | null {
-  for (let i = 0; i < bridges.length; i++) {
-    const b = bridges[i];
+  for (const b of bridges) {
     if (b.destroyed) continue;
     const dx = x - b.x;
     const dy = y - b.y;
-    const along = (dx - dy) * 0.7071;
-    const across = (dx + dy) * 0.7071;
-    if (Math.abs(along) <= b.halfLength && Math.abs(across) <= b.halfWidth) {
+    const cosA = Math.cos(-b.angle);
+    const sinA = Math.sin(-b.angle);
+    const along = dx * cosA - dy * sinA;
+    const perp = dx * sinA + dy * cosA;
+    if (Math.abs(along) <= b.halfLength && Math.abs(perp) <= b.halfWidth) {
       return b;
     }
   }
   return null;
 }
 
+function distanceToWaterPolyline(x: number, y: number, points: Vec2[]): number {
+  let best = Infinity;
+  for (let i = 0; i < points.length - 1; i++) {
+    const seg = pointToSegment(x, y, points[i].x, points[i].y, points[i + 1].x, points[i + 1].y);
+    if (seg.dist < best) best = seg.dist;
+  }
+  return best;
+}
+
 export function isPointInShallowFord(x: number, y: number, waterZones: WaterZone[]): boolean {
-  const diag = y - x;
-  const sum = x + y;
-  for (let i = 0; i < waterZones.length; i++) {
-    const w = waterZones[i];
-    if (diag >= w.minDiag && diag <= w.maxDiag) {
-      if (Math.abs(sum - w.fordCenterSum) <= w.fordHalfWidth) {
-        return true;
+  for (const w of waterZones) {
+    if (distanceToWaterPolyline(x, y, w.points) <= w.halfWidth) {
+      for (const f of w.fords) {
+        if (Math.hypot(x - f.x, y - f.y) <= f.radius) {
+          return true;
+        }
       }
     }
   }
@@ -195,17 +532,16 @@ export function isPointInShallowFord(x: number, y: number, waterZones: WaterZone
 
 export function isPointOnRiverIsland(x: number, y: number, islands?: RiverIsland[]): boolean {
   if (!islands || islands.length === 0) return false;
-  for (let i = 0; i < islands.length; i++) {
-    const isl = islands[i];
+  for (const isl of islands) {
     const dx = x - isl.x;
     const dy = y - isl.y;
-    const cos = Math.cos(-isl.rotation);
-    const sin = Math.sin(-isl.rotation);
-    const lx = dx * cos - dy * sin;
-    const ly = dx * sin + dy * cos;
-    const nx = lx / Math.max(1, isl.rx);
-    const ny = ly / Math.max(1, isl.ry);
-    if (nx * nx + ny * ny <= 1.0) return true;
+    const cosR = Math.cos(-isl.rotation);
+    const sinR = Math.sin(-isl.rotation);
+    const lx = dx * cosR - dy * sinR;
+    const ly = dx * sinR + dy * cosR;
+    if ((lx * lx) / (isl.rx * isl.rx) + (ly * ly) / (isl.ry * isl.ry) <= 1) {
+      return true;
+    }
   }
   return false;
 }
@@ -216,19 +552,19 @@ export function isPointInDeepWater(
   waterZones: WaterZone[],
   bridges: BridgeSpan[],
   isVehicle: boolean,
-  riverIslands?: RiverIsland[]
+  islands?: RiverIsland[]
 ): boolean {
   if (waterZones.length === 0) return false;
   if (isPointOnIntactBridge(x, y, bridges)) return false;
-  if (isPointOnRiverIsland(x, y, riverIslands)) return false;
-
-  const diag = y - x;
-  const sum = x + y;
-  for (let i = 0; i < waterZones.length; i++) {
-    const w = waterZones[i];
-    if (diag >= w.minDiag && diag <= w.maxDiag) {
-      if (!isVehicle && Math.abs(sum - w.fordCenterSum) <= w.fordHalfWidth) {
-        return false;
+  if (isPointOnRiverIsland(x, y, islands)) return false;
+  for (const w of waterZones) {
+    if (distanceToWaterPolyline(x, y, w.points) <= w.halfWidth) {
+      if (!isVehicle) {
+        for (const f of w.fords) {
+          if (Math.hypot(x - f.x, y - f.y) <= f.radius) {
+            return false;
+          }
+        }
       }
       return true;
     }
@@ -237,724 +573,620 @@ export function isPointInDeepWater(
 }
 
 export function isPointOnRoad(x: number, y: number, roads: MapRoad[]): boolean {
-  for (const r of roads) {
-    for (let i = 0; i < r.points.length - 1; i++) {
-      const a = r.points[i];
-      const b = r.points[i + 1];
-      const dx = b.x - a.x;
-      const dy = b.y - a.y;
-      const lenSq = dx * dx + dy * dy;
-      if (lenSq < 1) continue;
-      let t = ((x - a.x) * dx + (y - a.y) * dy) / lenSq;
-      if (t < 0) t = 0;
-      else if (t > 1) t = 1;
-      const px = a.x + t * dx;
-      const py = a.y + t * dy;
-      if (Math.hypot(x - px, y - py) <= r.width * 0.65) return true;
+  for (const road of roads) {
+    for (let i = 0; i < road.points.length - 1; i++) {
+      const a = road.points[i];
+      const b = road.points[i + 1];
+      const seg = pointToSegment(x, y, a.x, a.y, b.x, b.y);
+      if (seg.dist <= road.width * 0.56) {
+        return true;
+      }
     }
   }
   return false;
 }
 
 export function isPointInForest(x: number, y: number, forests: ForestZone[]): boolean {
-  for (let i = 0; i < forests.length; i++) {
-    const f = forests[i];
+  for (const f of forests) {
     const dx = x - f.x;
     const dy = y - f.y;
-    const cos = Math.cos(-f.rotation);
-    const sin = Math.sin(-f.rotation);
-    const lx = dx * cos - dy * sin;
-    const ly = dx * sin + dy * cos;
-    const nx = lx / Math.max(1, f.rx);
-    const ny = ly / Math.max(1, f.ry);
-    if (nx * nx + ny * ny <= 1.0) return true;
+    const cosR = Math.cos(-f.rotation);
+    const sinR = Math.sin(-f.rotation);
+    const lx = dx * cosR - dy * sinR;
+    const ly = dx * sinR + dy * cosR;
+    if ((lx * lx) / (f.rx * f.rx) + (ly * ly) / (f.ry * f.ry) <= 1) {
+      return true;
+    }
   }
   return false;
 }
 
 export function isPointInMarsh(x: number, y: number, marshes: MarshZone[]): boolean {
-  for (let i = 0; i < marshes.length; i++) {
-    const m = marshes[i];
+  for (const m of marshes) {
     const dx = x - m.x;
     const dy = y - m.y;
-    const cos = Math.cos(-m.rotation);
-    const sin = Math.sin(-m.rotation);
-    const lx = dx * cos - dy * sin;
-    const ly = dx * sin + dy * cos;
-    const nx = lx / Math.max(1, m.rx);
-    const ny = ly / Math.max(1, m.ry);
-    if (nx * nx + ny * ny <= 1.0) return true;
+    const cosR = Math.cos(-m.rotation);
+    const sinR = Math.sin(-m.rotation);
+    const lx = dx * cosR - dy * sinR;
+    const ly = dx * sinR + dy * cosR;
+    if ((lx * lx) / (m.rx * m.rx) + (ly * ly) / (m.ry * m.ry) <= 1) {
+      return true;
+    }
   }
   return false;
 }
 
 export function getElevationTierAt(x: number, y: number, hills: ElevationHill[]): 0 | 1 | 2 {
   let best: 0 | 1 | 2 = 0;
-  for (let i = 0; i < hills.length; i++) {
-    const h = hills[i];
-    const nx = (x - h.x) / Math.max(1, h.rx);
-    const ny = (y - h.y) / Math.max(1, h.ry);
-    const dSq = nx * nx + ny * ny;
-    if (dSq <= 1.0) {
-      if (h.tier === 2 && dSq <= (h.isPlateau ? 0.62 : 0.42)) {
-        return 2;
-      }
-      if (best < 1) best = 1;
+  for (const h of hills) {
+    const norm =
+      ((x - h.x) * (x - h.x)) / (h.rx * h.rx) + ((y - h.y) * (y - h.y)) / (h.ry * h.ry);
+    if (norm <= 1) {
+      const t: 1 | 2 = h.tier === 2 && norm <= 0.45 ? 2 : 1;
+      if (t > best) best = t;
     }
   }
   return best;
 }
 
-export function generateMap(mapId: MapId): MapData {
-  const theme = MAP_THEMES[mapId];
-  const seed =
-    mapId === 'eastern_trenches'
-      ? 52467
-      : mapId === 'urban_crossroads'
-        ? 88123
-        : mapId === 'desert_ridge'
-          ? 41907
-          : mapId === 'river_crossing'
-            ? 73319
-            : 61942;
-  const rand = seededRandom(seed);
+function makeRng(seed: number) {
+  let s = seed >>> 0;
+  return () => {
+    s = (s * 1664525 + 1013904223) >>> 0;
+    return s / 4294967296;
+  };
+}
 
-  const S = 2; // Operational 6.4km scale factor over original 3.2km base layout
-  const playerHq: Vec2 = { x: 380 * S, y: 2820 * S };
-  const enemyHq: Vec2 = { x: 2820 * S, y: 380 * S };
+export function generateMap(mapId: MapId = 'donbas_salient', spawnConfig?: MapSpawnConfig): MapData {
+  const resolvedId: MapId = mapId === 'donbas_salient' ? 'donbas_salient' : 'donbas_salient';
+  const theme = MAP_THEMES[resolvedId];
+  const rand = makeRng(20240520);
 
-  const waterZones: WaterZone[] = [];
-  const bridges: BridgeSpan[] = [];
-  const railTracks: RailTrack[] = [];
+  const spawn = resolveSpawnLayout(
+    spawnConfig?.spawnLayout ?? 'west_east',
+    spawnConfig?.customPlayerHq,
+    spawnConfig?.customEnemyHq
+  );
+
+  let coverIdx = 1;
+  const covers: CoverObject[] = [];
   const initialMines: CustomMineSeed[] = [];
+  const forests: ForestZone[] = [];
+  const hills: ElevationHill[] = [];
+  const marshes: MarshZone[] = [];
   const riverIslands: RiverIsland[] = [];
+  const agriculturalFields: AgriculturalField[] = [];
+  const urbanPlazas: UrbanPlaza[] = [];
+  const shellScarZones: ShellScarZone[] = [];
 
-  if (mapId === 'river_crossing') {
-    // Wide diagonal river splitting SW (wy - wx > 230) from NE (wy - wx < -230)
-    // with a central fortified river island town splitting the highway into twin stone bridges!
-    waterZones.push({
-      id: 'riv_main',
-      minDiag: -230,
-      maxDiag: 230,
-      fordCenterSum: 4060 * S, // South-east shallow infantry ford near (4060, 4060)
-      fordHalfWidth: 230,
-    });
-    riverIslands.push({
-      id: 'island_central',
-      x: 1600 * S,
-      y: 1600 * S,
-      rx: 430,
-      ry: 210,
-      rotation: Math.PI * 0.25,
-    });
-    bridges.push(
-      {
-        id: 'bridge_center',
-        name: 'Central Island Stone Bridge',
-        x: 1600 * S,
-        y: 1600 * S,
-        halfLength: 275,
-        halfWidth: 64,
-        hp: 980,
-        maxHp: 980,
-        destroyed: false,
-      },
-      {
-        id: 'bridge_north',
-        name: 'North Arched Stone Bridge',
-        x: 1080 * S,
-        y: 1080 * S,
-        halfLength: 255,
-        halfWidth: 52,
-        hp: 840,
-        maxHp: 840,
-        destroyed: false,
-      }
-    );
-  }
-
-  if (mapId === 'rail_yard') {
-    // 4 parallel industrial rail lines running across the 6.4km theater
-    for (const offset of [-360 * S, -110 * S, 130 * S, 380 * S]) {
-      railTracks.push({
-        points: [
-          {
-            x: Math.max(200, Math.min(WORLD_W - 200, 360 * S + offset)),
-            y: Math.max(200, Math.min(WORLD_H - 200, 360 * S - offset)),
-          },
-          {
-            x: Math.max(200, Math.min(WORLD_W - 200, 2840 * S + offset)),
-            y: Math.max(200, Math.min(WORLD_H - 200, 2840 * S - offset)),
-          },
-        ],
-      });
-    }
-  }
-
-  // Pure Combat Sandbox: zero capture points
-  const sectors: Sector[] = [];
-
-  // Operational highway & lateral road network (fast vehicle maneuver corridors)
-  const roads: MapRoad[] = [
+  // =========================================================================
+  // 1. BAKHMUTKA RIVER VALLEY, 3 DESTRUCTIBLE BRIDGES & 2 INFANTRY FORDS
+  // =========================================================================
+  const waterZones: WaterZone[] = [
     {
-      width: 76,
+      id: 'bakhmutka_river',
       points: [
-        { x: 180 * S, y: 3020 * S },
-        { x: 920 * S, y: 2280 * S },
-        { x: 1600 * S, y: 1600 * S },
-        { x: 2280 * S, y: 920 * S },
-        { x: 3020 * S, y: 180 * S },
+        { x: 3630, y: -120 },
+        { x: 3685, y: 520 },
+        { x: 3625, y: 1020 },
+        { x: 3560, y: 1620 },
+        { x: 3610, y: 2120 },
+        { x: 3715, y: 2680 },
+        { x: 3735, y: 3140 },
+        { x: 3745, y: 3680 },
+        { x: 3665, y: 4320 },
+        { x: 3605, y: 4920 },
+        { x: 3680, y: 5640 },
+        { x: 3725, y: 6520 },
+      ],
+      halfWidth: 96,
+      fords: [
+        { x: 3595, y: 2040, radius: 132 },
+        { x: 3682, y: 5720, radius: 136 },
       ],
     },
-    ...(mapId === 'river_crossing'
-      ? [
-          {
-            width: 56,
-            points: [
-              { x: 640 * S, y: 1520 * S },
-              { x: 1080 * S, y: 1080 * S },
-              { x: 1520 * S, y: 640 * S },
-            ],
-          },
-          {
-            width: 48,
-            points: [
-              { x: 1580 * S, y: 2480 * S },
-              { x: 2030 * S, y: 2030 * S },
-              { x: 2480 * S, y: 1580 * S },
-            ],
-          },
-          // Lateral rear feeder roads on both riverbanks for reserve redeployment
-          {
-            width: 48,
-            points: [
-              { x: 1200 * S, y: 400 * S },
-              { x: 1900 * S, y: 1100 * S },
-              { x: 2600 * S, y: 1800 * S },
-            ],
-          },
-        ]
-      : [
-          {
-            width: 58,
-            points: [
-              { x: 560 * S, y: 560 * S },
-              { x: 1120 * S, y: 1120 * S },
-              { x: 1600 * S, y: 1600 * S },
-              { x: 2080 * S, y: 2080 * S },
-              { x: 2640 * S, y: 2640 * S },
-            ],
-          },
-          // Parallel northern & southern flanking dirt/asphalt tracks for armored convoys
-          {
-            width: 46,
-            points: [
-              { x: 460 * S, y: 2200 * S },
-              { x: 1120 * S, y: 1120 * S },
-              { x: 2200 * S, y: 460 * S },
-            ],
-          },
-          {
-            width: 46,
-            points: [
-              { x: 1000 * S, y: 2740 * S },
-              { x: 2080 * S, y: 2080 * S },
-              { x: 2740 * S, y: 1000 * S },
-            ],
-          },
-        ]),
   ];
 
-  const covers: CoverObject[] = [];
-  let cid = 1;
-  const addCover = (c: Omit<CoverObject, 'id'>) => {
-    covers.push({ id: `cov_${cid++}`, ...c });
+  const bridges: BridgeSpan[] = [
+    {
+      id: 'br_north_m03',
+      name: 'M-03 North Highway Bridge',
+      x: 3625,
+      y: 1020,
+      angle: 0.04,
+      halfLength: 165,
+      halfWidth: 66,
+      hp: 920,
+      maxHp: 920,
+      destroyed: false,
+    },
+    {
+      id: 'br_central_town',
+      name: 'Central Boulevard Bridge',
+      x: 3735,
+      y: 3140,
+      angle: -0.02,
+      halfLength: 168,
+      halfWidth: 72,
+      hp: 940,
+      maxHp: 940,
+      destroyed: false,
+    },
+    {
+      id: 'br_south_supply',
+      name: 'Southern Supply Bridge',
+      x: 3605,
+      y: 4920,
+      angle: 0.03,
+      halfLength: 165,
+      halfWidth: 66,
+      hp: 900,
+      maxHp: 900,
+      destroyed: false,
+    },
+  ];
+
+  // Small fortified reed island south of the Central Bridge
+  riverIslands.push({
+    id: 'isl_river_sandbar',
+    x: 3745,
+    y: 3680,
+    rx: 76,
+    ry: 135,
+    rotation: 0.08,
+  });
+
+  // =========================================================================
+  // 2. ROAD NETWORK & DUAL FREIGHT RAIL CORRIDOR
+  // =========================================================================
+  const roads: MapRoad[] = [
+    // M-03 Northern Highway (East-West)
+    {
+      points: [
+        { x: 0, y: 1040 },
+        { x: 1460, y: 1020 },
+        { x: 2620, y: 1010 },
+        { x: 3625, y: 1020 },
+        { x: 4920, y: 990 },
+        { x: 6400, y: 1020 },
+      ],
+      width: 96,
+    },
+    // Central Independence Boulevard (East-West)
+    {
+      points: [
+        { x: 0, y: 3150 },
+        { x: 1460, y: 3140 },
+        { x: 2620, y: 3140 },
+        { x: 3735, y: 3140 },
+        { x: 4940, y: 3130 },
+        { x: 6400, y: 3140 },
+      ],
+      width: 104,
+    },
+    // Southern Supply Highway (East-West)
+    {
+      points: [
+        { x: 0, y: 4960 },
+        { x: 1480, y: 4920 },
+        { x: 2620, y: 4910 },
+        { x: 3605, y: 4920 },
+        { x: 4900, y: 4940 },
+        { x: 6400, y: 4920 },
+      ],
+      width: 88,
+    },
+    // Western Ring & Farm Road (North-South)
+    {
+      points: [
+        { x: 1460, y: 0 },
+        { x: 1460, y: 1020 },
+        { x: 1460, y: 2080 },
+        { x: 1460, y: 3140 },
+        { x: 1480, y: 4920 },
+        { x: 1480, y: 6400 },
+      ],
+      width: 78,
+    },
+    // Central Civic Avenue (North-South through Western Town Core)
+    {
+      points: [
+        { x: 2620, y: 0 },
+        { x: 2620, y: 1010 },
+        { x: 2620, y: 2060 },
+        { x: 2620, y: 3140 },
+        { x: 2620, y: 4120 },
+        { x: 2620, y: 4910 },
+        { x: 2620, y: 6400 },
+      ],
+      width: 84,
+    },
+    // Eastern Industrial & Suburb Lateral Avenue (North-South)
+    {
+      points: [
+        { x: 4920, y: 0 },
+        { x: 4920, y: 990 },
+        { x: 4940, y: 2060 },
+        { x: 4940, y: 3130 },
+        { x: 4920, y: 4120 },
+        { x: 4900, y: 4940 },
+        { x: 4900, y: 6400 },
+      ],
+      width: 76,
+    },
+    // Northern Urban Cross-Street (y = 2060)
+    {
+      points: [
+        { x: 1460, y: 2080 },
+        { x: 2620, y: 2060 },
+        { x: 3320, y: 2060 },
+      ],
+      width: 62,
+    },
+    // Southern Urban Cross-Street (y = 4120)
+    {
+      points: [
+        { x: 1475, y: 4120 },
+        { x: 2620, y: 4120 },
+        { x: 3380, y: 4120 },
+      ],
+      width: 62,
+    },
+    // Eastern Industrial Feeder (x = 4080..4940 at y = 2060)
+    {
+      points: [
+        { x: 4060, y: 2060 },
+        { x: 4940, y: 2060 },
+        { x: 5680, y: 2060 },
+      ],
+      width: 58,
+    },
+    // Eastern Suburb Feeder (x = 4080..5720 at y = 4120)
+    {
+      points: [
+        { x: 4060, y: 4120 },
+        { x: 4920, y: 4120 },
+        { x: 5720, y: 4120 },
+      ],
+      width: 56,
+    },
+    // Western Farmland Dirt Track (North-South at x = 760)
+    {
+      points: [
+        { x: 760, y: 1030 },
+        { x: 760, y: 3145 },
+        { x: 760, y: 4950 },
+      ],
+      width: 48,
+    },
+  ];
+
+  const railTracks: RailTrack[] = [
+    // Main Eastern Donbas Freight Line (double track N->S)
+    {
+      points: [
+        { x: 4260, y: 0 },
+        { x: 4260, y: 6400 },
+      ],
+    },
+    {
+      points: [
+        { x: 4322, y: 0 },
+        { x: 4322, y: 6400 },
+      ],
+    },
+    // Industrial Yard Siding Spur (AZOM / Container Yard)
+    {
+      points: [
+        { x: 4390, y: 1180 },
+        { x: 4390, y: 2940 },
+      ],
+    },
+  ];
+
+  // =========================================================================
+  // 3. GROUND SCENERY LAYERS (AGRICULTURAL FIELDS, URBAN PLAZAS, SHELL SCARS)
+  // =========================================================================
+  const fieldDefs: Array<[number, number, number, number, number, AgriculturalField['tone']]> = [
+    // NW Farmland grid
+    [400, 460, 560, 620, 0.02, 'chernozem'],
+    [1080, 460, 520, 620, -0.01, 'stubble'],
+    [380, 1560, 580, 740, 0.01, 'winter_wheat'],
+    [1100, 1560, 480, 740, -0.02, 'fallow'],
+    [380, 2560, 580, 720, 0.0, 'stubble'],
+    [1100, 2560, 460, 700, 0.01, 'chernozem'],
+    // SW Farmland grid
+    [380, 3680, 580, 720, -0.01, 'fallow'],
+    [1100, 3680, 480, 700, 0.02, 'winter_wheat'],
+    [380, 4460, 580, 560, 0.01, 'chernozem'],
+    [1100, 4460, 480, 560, -0.01, 'stubble'],
+    [460, 5640, 760, 860, 0.02, 'winter_wheat'],
+    [1140, 5660, 440, 840, 0.0, 'fallow'],
+    // North & South border fields
+    [2040, 420, 820, 560, 0.0, 'stubble'],
+    [3140, 420, 640, 560, -0.02, 'chernozem'],
+    [2040, 5680, 820, 820, 0.01, 'chernozem'],
+    [3120, 5680, 620, 820, -0.01, 'winter_wheat'],
+    [5720, 5660, 880, 840, 0.02, 'fallow'],
+    [5720, 440, 880, 580, -0.02, 'stubble'],
+  ];
+  for (const [x, y, w, h, angle, tone] of fieldDefs) {
+    agriculturalFields.push({ x, y, w, h, angle, tone });
+  }
+
+  const plazaDefs: Array<[number, number, number, number, UrbanPlaza['tone']]> = [
+    // Western Town Micro-districts & Civic Square
+    [2040, 1540, 820, 760, 'concrete'],
+    [3020, 1540, 540, 740, 'concrete'],
+    [2040, 2600, 820, 740, 'asphalt'],
+    [3040, 2600, 540, 740, 'concrete'],
+    [2620, 3140, 440, 360, 'concrete'], // Central Civic Square
+    [2040, 3620, 820, 680, 'concrete'],
+    [3060, 3620, 560, 680, 'asphalt'],
+    [2040, 4520, 820, 520, 'concrete'],
+    [3040, 4520, 540, 520, 'concrete'],
+    // Eastern AZOM Heavy Industrial & Rail Yard Pads
+    [4600, 1540, 480, 760, 'industrial'],
+    [4600, 2580, 480, 760, 'industrial'],
+    [4020, 1560, 340, 720, 'industrial'],
+    [4040, 2580, 320, 720, 'industrial'],
+    // Eastern Suburbs & Command Compound
+    [5460, 1540, 540, 520, 'asphalt'],
+  ];
+  for (const [x, y, w, h, tone] of plazaDefs) {
+    urbanPlazas.push({ x, y, w, h, tone });
+  }
+
+  const scarDefs: Array<[number, number, number, number, number]> = [
+    [5360, 2620, 360, 420, 0.85],
+    [5420, 3580, 380, 440, 0.9],
+    [5380, 4540, 360, 420, 0.85],
+    [4560, 3560, 320, 340, 0.72],
+    [3980, 3140, 240, 320, 0.78],
+    [3380, 2480, 220, 280, 0.65],
+    [3420, 3840, 240, 300, 0.7],
+    [1220, 2640, 260, 300, 0.58],
+    [1240, 3640, 260, 300, 0.58],
+    [4520, 1520, 300, 280, 0.62],
+  ];
+  for (const [x, y, rx, ry, intensity] of scarDefs) {
+    shellScarZones.push({ x, y, rx, ry, intensity });
+  }
+
+  // =========================================================================
+  // 4. TOPOGRAPHY: COMMANDING RIDGES, PLATEAUS & FLOODPLAIN MARSHES
+  // =========================================================================
+  hills.push(
+    // NE Command Heights (overlooking AZOM & M-03)
+    { id: 'hill_ne_heights', x: 5620, y: 1460, rx: 520, ry: 400, tier: 2, isPlateau: true },
+    // SE Monastery Ridge (overlooking eastern trench belt & southern bridge)
+    { id: 'hill_se_monastery', x: 5520, y: 4580, rx: 520, ry: 420, tier: 2, isPlateau: true },
+    // NW Farm Overlook (western high ground overlooking Ivanivske)
+    { id: 'hill_nw_overlook', x: 960, y: 1580, rx: 430, ry: 340, tier: 2, isPlateau: true },
+    // SW Wooded Knoll
+    { id: 'hill_sw_knoll', x: 1020, y: 4540, rx: 410, ry: 330, tier: 1 },
+    // Central-North Ridge (west of northern bridge)
+    { id: 'hill_n_bridge', x: 3120, y: 660, rx: 340, ry: 240, tier: 1 },
+    // Eastern Center Trench Rise
+    { id: 'hill_e_center', x: 5560, y: 3120, rx: 380, ry: 360, tier: 1 }
+  );
+
+  // Armor-trapping wetlands & river floodplains
+  marshes.push(
+    { id: 'marsh_n_floodplain', x: 3890, y: 1480, rx: 170, ry: 230, rotation: 0.12 },
+    { id: 'marsh_c_west_bank', x: 3450, y: 2660, rx: 145, ry: 210, rotation: -0.08 },
+    { id: 'marsh_s_floodplain', x: 3920, y: 4380, rx: 175, ry: 240, rotation: 0.15 },
+    { id: 'marsh_s_ford_bog', x: 3430, y: 5540, rx: 190, ry: 220, rotation: -0.1 },
+    { id: 'marsh_nw_lowland', x: 520, y: 2140, rx: 170, ry: 150, rotation: 0.2 },
+    { id: 'marsh_se_hollow', x: 4620, y: 5660, rx: 200, ry: 165, rotation: -0.15 }
+  );
+
+  // =========================================================================
+  // 5. HELPER FUNCTIONS FOR SAFE, NON-OVERLAPPING STRUCTURAL PLACEMENT
+  // =========================================================================
+  const nearImportantHq = (x: number, y: number, pad = 200) => {
+    const reservedHqs: Vec2[] = [
+      spawn.playerHq,
+      spawn.enemyHq,
+      { x: 560, y: 3140 },
+      { x: 5840, y: 3140 },
+      { x: 2620, y: 560 },
+      { x: 2620, y: 5840 },
+      { x: 3180, y: 540 },
+      { x: 3180, y: 5840 },
+    ];
+    return reservedHqs.some((h) => Math.hypot(x - h.x, y - h.y) < pad);
   };
 
-  const addDugout = (x: number, y: number, ownerTeam?: 'player' | 'enemy') => {
+  const addCover = (c: Omit<CoverObject, 'id'>) => {
+    covers.push({ id: `cov_${coverIdx++}`, ...c });
+  };
+
+  const addTrench = (x1: number, y1: number, x2: number, y2: number, hp = 460) => {
+    addCover({
+      kind: 'trench',
+      x: x1,
+      y: y1,
+      x2,
+      y2,
+      radius: 22,
+      hp,
+      maxHp: hp,
+      protection: 0.75,
+      directional: true,
+      blocksSight: false,
+      destroyed: false,
+    });
+  };
+
+  const addZigZagTrenchLine = (pts: Vec2[]) => {
+    for (let i = 0; i < pts.length - 1; i++) {
+      addTrench(pts[i].x, pts[i].y, pts[i + 1].x, pts[i + 1].y);
+    }
+  };
+
+  const addDugout = (x: number, y: number, facing = Math.PI) => {
     addCover({
       kind: 'dugout',
       x,
       y,
-      width: 54,
-      height: 42,
-      radius: 26,
-      hp: 580,
-      maxHp: 580,
+      radius: 34,
+      facing,
+      hp: 760,
+      maxHp: 760,
       protection: 0.84,
       directional: false,
-      blocksSight: true,
-      ownerTeam,
+      blocksSight: false,
       destroyed: false,
       occupantIds: [],
-      occupantCapacity: 6,
-      windowFlash: 0,
-      hasCamoNet: true,
-      hasAmmoCrates: true,
+      occupantCapacity: 5,
     });
   };
 
-  const addZigZagTrench = (
-    cx: number,
-    cy: number,
-    ownerTeam?: 'player' | 'enemy',
-    withDugout = true
-  ) => {
-    // 3 connected sawtooth zig-zag earthwork bays with revetments, duckboards & parapet berms
-    const p0 = { x: cx - 114, y: cy - 86 };
-    const p1 = { x: cx - 18, y: cy - 42 };
-    const p2 = { x: cx + 18, y: cy + 42 };
-    const p3 = { x: cx + 114, y: cy + 86 };
-
-    addCover({
-      kind: 'trench',
-      x: p0.x,
-      y: p0.y,
-      x2: p1.x,
-      y2: p1.y,
-      radius: 18,
-      hp: 460,
-      maxHp: 460,
-      protection: 0.75,
-      directional: false,
-      blocksSight: false,
-      ownerTeam,
-      destroyed: false,
-      hasCamoNet: true,
-      hasAmmoCrates: false,
-    });
-    addCover({
-      kind: 'trench',
-      x: p1.x,
-      y: p1.y,
-      x2: p2.x,
-      y2: p2.y,
-      radius: 18,
-      hp: 460,
-      maxHp: 460,
-      protection: 0.75,
-      directional: false,
-      blocksSight: false,
-      ownerTeam,
-      destroyed: false,
-      hasCamoNet: false,
-      hasAmmoCrates: true,
-    });
-    addCover({
-      kind: 'trench',
-      x: p2.x,
-      y: p2.y,
-      x2: p3.x,
-      y2: p3.y,
-      radius: 18,
-      hp: 460,
-      maxHp: 460,
-      protection: 0.75,
-      directional: false,
-      blocksSight: false,
-      ownerTeam,
-      destroyed: false,
-      hasCamoNet: ownerTeam !== undefined,
-      hasAmmoCrates: true,
-    });
-
-    if (withDugout) {
-      // Recessed timber-roofed dugout bunker tucked behind the traverse shoulder (off road centerline)
-      const dir = ownerTeam === 'enemy' ? 1 : -1;
-      const shoulder = ownerTeam === 'enemy' ? 54 : -54;
-      addDugout(cx + dir * 44 + shoulder, cy - dir * 44 + shoulder, ownerTeam);
-    }
-  };
-
-  const addPillbox = (x: number, y: number, facing: number, ownerTeam?: 'player' | 'enemy') => {
+  const addPillbox = (x: number, y: number, facing = Math.PI) => {
     addCover({
       kind: 'pillbox',
       x,
       y,
-      width: 58,
-      height: 48,
-      radius: 28,
-      hp: 1100,
-      maxHp: 1100,
+      radius: 38,
+      facing,
+      hp: 2100,
+      maxHp: 2100,
       protection: 0.88,
       directional: false,
       blocksSight: true,
-      facing,
-      ownerTeam,
       destroyed: false,
       occupantIds: [],
-      occupantCapacity: 5,
-      windowFlash: 0,
+      occupantCapacity: 4,
     });
   };
 
-  const addDragonsTeethLine = (
-    x1: number,
-    y1: number,
-    x2: number,
-    y2: number,
-    ownerTeam?: 'player' | 'enemy'
-  ) => {
+  const addSandbag = (x1: number, y1: number, x2: number, y2: number) => {
+    addCover({
+      kind: 'sandbag',
+      x: x1,
+      y: y1,
+      x2,
+      y2,
+      radius: 16,
+      hp: 460,
+      maxHp: 460,
+      protection: 0.66,
+      directional: true,
+      blocksSight: false,
+      destroyed: false,
+    });
+  };
+
+  const addWall = (x1: number, y1: number, x2: number, y2: number) => {
+    addCover({
+      kind: 'wall',
+      x: x1,
+      y: y1,
+      x2,
+      y2,
+      radius: 15,
+      hp: 760,
+      maxHp: 760,
+      protection: 0.74,
+      directional: true,
+      blocksSight: true,
+      destroyed: false,
+    });
+  };
+
+  const addWire = (x1: number, y1: number, x2: number, y2: number) => {
+    addCover({
+      kind: 'barbed_wire',
+      x: x1,
+      y: y1,
+      x2,
+      y2,
+      radius: 18,
+      hp: 360,
+      maxHp: 360,
+      protection: 0.08,
+      directional: false,
+      blocksSight: false,
+      destroyed: false,
+    });
+  };
+
+  const addDragonsTeeth = (x1: number, y1: number, x2: number, y2: number) => {
     addCover({
       kind: 'dragons_teeth',
       x: x1,
       y: y1,
       x2,
       y2,
-      radius: 13,
-      hp: 520,
-      maxHp: 520,
-      protection: 0.45,
-      directional: true,
+      radius: 22,
+      hp: 1500,
+      maxHp: 1500,
+      protection: 0.36,
+      directional: false,
       blocksSight: false,
-      ownerTeam,
       destroyed: false,
     });
   };
 
-  // Player SW Alpha Trenchlines, Flank Pickets & Dugouts (6.4km operational positions)
-  addZigZagTrench(1055 * S, 2145 * S, 'player', true);
-  addZigZagTrench(790 * S, 2410 * S, 'player', true);
-  addZigZagTrench(1275 * S, 1985 * S, 'player', false);
-  addZigZagTrench(690 * S, 1840 * S, 'player', false);
-  addZigZagTrench(1460 * S, 2560 * S, 'player', false);
-  addPillbox(880 * S, 2320 * S, -Math.PI * 0.25, 'player');
-
-  // Enemy NE Bravo Redoubt Trenchlines, Wide Frontline Belt & Concrete Pillboxes
-  addZigZagTrench(2145 * S, 1055 * S, 'enemy', true);
-  addZigZagTrench(2410 * S, 790 * S, 'enemy', true);
-  addZigZagTrench(1925 * S, 1215 * S, 'enemy', true);
-  addZigZagTrench(1560 * S, 780 * S, 'enemy', true);
-  addZigZagTrench(2420 * S, 1640 * S, 'enemy', true);
-  addPillbox(2320 * S, 880 * S, Math.PI * 0.75, 'enemy');
-  addPillbox(1640 * S, 860 * S, Math.PI * 0.75, 'enemy');
-  addPillbox(2340 * S, 1560 * S, Math.PI * 0.75, 'enemy');
-  addDragonsTeethLine(2015 * S, 1020 * S, 2150 * S, 1155 * S, 'enemy');
-  addDragonsTeethLine(1040 * S, 2045 * S, 1175 * S, 2180 * S, 'player');
-
-  // Theater-specific central fortifications, dugouts, pillboxes, dragon's teeth & minefields
-  if (mapId === 'eastern_trenches') {
-    addZigZagTrench(1560 * S, 1560 * S, undefined, true);
-    addZigZagTrench(1170 * S, 1185 * S, undefined, true);
-    addZigZagTrench(2030 * S, 2015 * S, undefined, true);
-    addZigZagTrench(1755 * S, 1395 * S, 'enemy', true);
-    addZigZagTrench(1425 * S, 1785 * S, 'player', false);
-    addPillbox(1810 * S, 1295 * S, Math.PI * 0.75, 'enemy');
-    addDragonsTeethLine(1690 * S, 1320 * S, 1815 * S, 1445 * S, 'enemy');
-    initialMines.push(
-      { kind: 'at_mine', x: 1860 * S, y: 1340 * S, team: 'enemy' },
-      { kind: 'ap_mine', x: 1715 * S, y: 1470 * S, team: 'enemy' },
-      { kind: 'at_mine', x: 2040 * S, y: 1160 * S, team: 'enemy' },
-      { kind: 'at_mine', x: 1460 * S, y: 940 * S, team: 'enemy' },
-      { kind: 'at_mine', x: 2240 * S, y: 1740 * S, team: 'enemy' }
-    );
-  } else if (mapId === 'desert_ridge') {
-    addZigZagTrench(1470 * S, 1690 * S, undefined, true);
-    addZigZagTrench(1745 * S, 1485 * S, 'enemy', true);
-    addZigZagTrench(1165 * S, 1165 * S, undefined, true);
-    addZigZagTrench(2065 * S, 2065 * S, undefined, true);
-    addPillbox(1795 * S, 1390 * S, Math.PI * 0.75, 'enemy');
-    addDragonsTeethLine(1655 * S, 1365 * S, 1820 * S, 1530 * S, 'enemy');
-    initialMines.push(
-      { kind: 'at_mine', x: 1780 * S, y: 1420 * S, team: 'enemy' },
-      { kind: 'at_mine', x: 1940 * S, y: 1260 * S, team: 'enemy' },
-      { kind: 'ap_mine', x: 1680 * S, y: 1540 * S, team: 'enemy' }
-    );
-  } else if (mapId === 'river_crossing') {
-    // Reinforced bank earthworks, pillboxes & dragon's teeth overlooking both bridges
-    addZigZagTrench(1275 * S, 1925 * S, 'player', true);
-    addZigZagTrench(1925 * S, 1275 * S, 'enemy', true);
-    addZigZagTrench(1335 * S, 845 * S, 'enemy', true);
-    addZigZagTrench(2265 * S, 1795 * S, 'enemy', true);
-    addPillbox(1790 * S, 1410 * S, Math.PI * 0.75, 'enemy');
-    addPillbox(1235 * S, 925 * S, Math.PI * 0.75, 'enemy');
-    addDragonsTeethLine(1760 * S, 1315 * S, 1885 * S, 1440 * S, 'enemy');
-    initialMines.push(
-      { kind: 'at_mine', x: 1810 * S, y: 1390 * S, team: 'enemy' },
-      { kind: 'at_mine', x: 1260 * S, y: 900 * S, team: 'enemy' },
-      { kind: 'ap_mine', x: 2150 * S, y: 1910 * S, team: 'enemy' },
-      { kind: 'ap_mine', x: 1920 * S, y: 1440 * S, team: 'enemy' },
-      { kind: 'at_mine', x: 2060 * S, y: 1140 * S, team: 'enemy' }
-    );
-  } else if (mapId === 'rail_yard') {
-    addDugout(1365 * S, 1835 * S, 'player');
-    addDugout(1835 * S, 1365 * S, 'enemy');
-    addDugout(1180 * S, 1180 * S, undefined);
-    addDugout(2020 * S, 2020 * S, undefined);
-    const railcars: Array<{ x: number; y: number }> = [
-      { x: 1080 * S, y: 1080 * S },
-      { x: 1260 * S, y: 1260 * S },
-      { x: 1490 * S, y: 1490 * S },
-      { x: 1720 * S, y: 1720 * S },
-      { x: 1940 * S, y: 1940 * S },
-      { x: 2140 * S, y: 2140 * S },
-      { x: 1040 * S, y: 1420 * S },
-      { x: 1240 * S, y: 1620 * S },
-      { x: 1460 * S, y: 1840 * S },
-      { x: 1680 * S, y: 2060 * S },
-      { x: 1420 * S, y: 1040 * S },
-      { x: 1620 * S, y: 1240 * S },
-      { x: 1840 * S, y: 1460 * S },
-      { x: 2060 * S, y: 1680 * S },
-      { x: 1760 * S, y: 1010 * S },
-      { x: 1010 * S, y: 1760 * S },
-    ];
-    for (const rc of railcars) {
-      addCover({
-        kind: 'railcar',
-        x: rc.x,
-        y: rc.y,
-        radius: 28,
-        width: 66,
-        height: 28,
-        floors: 1,
-        hp: 620,
-        maxHp: 620,
-        protection: 0.72,
-        directional: true,
-        blocksSight: true,
-        destroyed: false,
-      });
-    }
-    initialMines.push(
-      { kind: 'at_mine', x: 1690 * S, y: 1510 * S, team: 'enemy' },
-      { kind: 'ap_mine', x: 1450 * S, y: 1450 * S, team: 'enemy' },
-      { kind: 'at_mine', x: 1960 * S, y: 1240 * S, team: 'enemy' }
-    );
-  } else {
-    addDugout(1450 * S, 1750 * S, 'player');
-    addDugout(1750 * S, 1450 * S, 'enemy');
-  }
-
-  // Handcrafted Architectural Landmarks & Common City/Town Buildings tailored per theater
-  const buildingSpecs: Array<{
-    x: number;
-    y: number;
-    style: BuildingStyle;
-    isCheckpoint?: boolean;
-    capOverride?: number;
-  }> =
-    mapId === 'urban_crossroads'
-      ? [
-          // Civic Town Center & Boulevard Blocks (Men of War micro-cover + CoH boulevard chokes)
-          { x: 1470, y: 1520, style: 'town_hall' },
-          { x: 1750, y: 1690, style: 'office_block' },
-          { x: 1320, y: 1020, style: 'l_apartment' },
-          { x: 2180, y: 1840, style: 'courtyard' },
-          { x: 1040, y: 1360, style: 'school' },
-          { x: 1880, y: 2180, style: 'clinic' },
-          { x: 840, y: 2040, style: 'corner_shop' },
-          { x: 2340, y: 1120, style: 'corner_shop' },
-          { x: 1580, y: 1180, style: 'church' },
-          { x: 1620, y: 2020, style: 'gas_station' },
-          { x: 1180, y: 1620, style: 'ruin_corner' },
-          { x: 2010, y: 1540, style: 'ruin_shell' },
-          { x: 2480, y: 740, style: 'l_apartment' },
-          { x: 720, y: 2460, style: 'courtyard' },
-          { x: 1180, y: 740, style: 'watchtower' },
-          { x: 2460, y: 1960, style: 'train_station' },
-          { x: 1300, y: 1940, style: 'village_house', isCheckpoint: true, capOverride: 3 },
-          { x: 1900, y: 1260, style: 'village_house', isCheckpoint: true, capOverride: 3 },
-        ]
-      : mapId === 'desert_ridge'
-        ? [
-            // Canyon Outposts, Refinery Hangars & Watchtowers overlooking plateau passes (Broken Arrow combined arms)
-            { x: 1480, y: 1410, style: 'hangar' },
-            { x: 1740, y: 1810, style: 'factory' },
-            { x: 1060, y: 1280, style: 'watchtower' },
-            { x: 2140, y: 1920, style: 'watchtower' },
-            { x: 1390, y: 1580, style: 'ruin_shell' },
-            { x: 1810, y: 1610, style: 'silo' },
-            { x: 860, y: 2240, style: 'clinic' },
-            { x: 2340, y: 960, style: 'corner_shop' },
-            { x: 1540, y: 1880, style: 'gas_station' },
-            { x: 2560, y: 760, style: 'courtyard' },
-            { x: 640, y: 2440, style: 'l_apartment' },
-            { x: 1240, y: 1990, style: 'village_house', isCheckpoint: true, capOverride: 3 },
-            { x: 1960, y: 1210, style: 'village_house', isCheckpoint: true, capOverride: 3 },
-          ]
-        : mapId === 'river_crossing'
-          ? [
-              // Fortified River Island Town + Twin Bank Villages & Riverside Train Depot (CoH multi-stage bridgehead)
-              { x: 1560, y: 1545, style: 'church' },
-              { x: 1655, y: 1645, style: 'corner_shop' },
-              { x: 1530, y: 1650, style: 'ruin_shell' },
-              { x: 1320, y: 1760, style: 'courtyard' },
-              { x: 1880, y: 1440, style: 'town_hall' },
-              { x: 920, y: 1340, style: 'village_house' },
-              { x: 1360, y: 920, style: 'barn' },
-              { x: 860, y: 2220, style: 'train_station' },
-              { x: 2340, y: 980, style: 'school' },
-              { x: 2460, y: 740, style: 'clinic' },
-              { x: 740, y: 2460, style: 'gas_station' },
-              { x: 1120, y: 1880, style: 'watchtower' },
-              { x: 2080, y: 1310, style: 'silo' },
-              { x: 1410, y: 1710, style: 'village_house', isCheckpoint: true, capOverride: 3 },
-              { x: 1790, y: 1490, style: 'village_house', isCheckpoint: true, capOverride: 3 },
-            ]
-          : mapId === 'rail_yard'
-            ? [
-                // Parallel Industrial Freight Lanes, Central Train Station, Factories, Hangars & Silos
-                { x: 1540, y: 1540, style: 'train_station' },
-                { x: 1120, y: 1090, style: 'factory' },
-                { x: 2080, y: 2110, style: 'hangar' },
-                { x: 1360, y: 1210, style: 'silo' },
-                { x: 1840, y: 1990, style: 'silo' },
-                { x: 860, y: 2190, style: 'office_block' },
-                { x: 2340, y: 1010, style: 'clinic' },
-                { x: 1700, y: 1360, style: 'ruin_corner' },
-                { x: 1450, y: 1890, style: 'gas_station' },
-                { x: 1180, y: 1580, style: 'corner_shop' },
-                { x: 2540, y: 740, style: 'factory' },
-                { x: 660, y: 2460, style: 'hangar' },
-                { x: 1290, y: 1950, style: 'village_house', isCheckpoint: true, capOverride: 3 },
-                { x: 1910, y: 1250, style: 'village_house', isCheckpoint: true, capOverride: 3 },
-              ]
-            : [
-                // Eastern Trenches: Northern Peasant Village + Southern Industrial Ruins + Silos & Roadside Gas Station
-                { x: 1160, y: 1030, style: 'church' },
-                { x: 1040, y: 1120, style: 'village_house' },
-                { x: 1270, y: 950, style: 'barn' },
-                { x: 960, y: 1250, style: 'clinic' },
-                { x: 1460, y: 1730, style: 'corner_shop' },
-                { x: 1740, y: 1470, style: 'ruin_corner' },
-                { x: 2110, y: 2160, style: 'factory' },
-                { x: 1960, y: 2050, style: 'silo' },
-                { x: 2220, y: 1940, style: 'ruin_shell' },
-                { x: 1520, y: 1930, style: 'gas_station' },
-                { x: 860, y: 2210, style: 'village_house' },
-                { x: 2340, y: 990, style: 'l_apartment' },
-                { x: 2540, y: 740, style: 'school' },
-                { x: 660, y: 2460, style: 'barn' },
-                { x: 1620, y: 740, style: 'watchtower' },
-                { x: 2460, y: 1660, style: 'watchtower' },
-                { x: 1230, y: 2010, style: 'village_house', isCheckpoint: true, capOverride: 3 },
-                { x: 1970, y: 1190, style: 'village_house', isCheckpoint: true, capOverride: 3 },
-              ];
-
-  for (const b of buildingSpecs) {
-    const spec = createBuildingCoverSpec(b.style, b.x * S, b.y * S, {
-      isCheckpoint: b.isCheckpoint,
-      ...(b.capOverride !== undefined ? { occupantCapacity: b.capOverride } : {}),
-      ...(b.isCheckpoint ? { sizeTier: 'small', width: 46, height: 38, floors: 1 } : {}),
+  const addDroneNet = (x1: number, y1: number, x2: number, y2: number) => {
+    addCover({
+      kind: 'drone_net',
+      x: x1,
+      y: y1,
+      x2,
+      y2,
+      radius: 24,
+      hp: 420,
+      maxHp: 420,
+      protection: 0.14,
+      directional: false,
+      blocksSight: false,
+      destroyed: false,
     });
-    addCover(spec);
-  }
-
-  // Fortified Industrial Yards with perimeter walls, sawtooth factory warehouse & chain-detonating Fuel Depots
-  const addIndustrialYard = (cx: number, cy: number) => {
-    const wx = cx * S;
-    const wy = cy * S;
-    if (isPointInDeepWater(wx, wy, waterZones, [], true, riverIslands)) return;
-    addCover(
-      createBuildingCoverSpec('factory', wx - 70, wy - 45, {
-        hp: 1080,
-        maxHp: 1080,
-        occupantCapacity: 9,
-        sizeTier: 'large',
-      })
-    );
-    // 3 clustered volatile fuel storage tanks spaced ~64u apart for dramatic chain explosions
-    const tankOffsets: Array<[number, number]> = [
-      [56, -24],
-      [118, 6],
-      [68, 42],
-    ];
-    for (const [ox, oy] of tankOffsets) {
-      addCover({
-        kind: 'fuel_tank',
-        x: wx + ox,
-        y: wy + oy,
-        radius: 22,
-        hp: 160,
-        maxHp: 160,
-        protection: 0.45,
-        directional: true,
-        blocksSight: true,
-        destroyed: false,
-      });
-    }
-    // Perimeter compound walls enclosing the yard (with entry gaps on SW & NE sides)
-    const wallSegs: Array<[number, number, number, number]> = [
-      [-150, -110, 155, -110],
-      [155, -110, 155, 110],
-      [-150, 110, 75, 110],
-      [-150, -110, -150, 30],
-    ];
-    for (const [ax, ay, bx, by] of wallSegs) {
-      addCover({
-        kind: 'wall',
-        x: wx + ax,
-        y: wy + ay,
-        x2: wx + bx,
-        y2: wy + by,
-        radius: 10,
-        hp: 340,
-        maxHp: 340,
-        protection: 0.68,
-        directional: true,
-        blocksSight: false,
-        destroyed: false,
-      });
-    }
   };
 
-  if (mapId === 'river_crossing') {
-    addIndustrialYard(1050, 1980);
-    addIndustrialYard(2160, 1180);
-  } else if (mapId === 'desert_ridge') {
-    addIndustrialYard(1340, 1220);
-    addIndustrialYard(1980, 1860);
-  } else {
-    addIndustrialYard(1180, 1460);
-    addIndustrialYard(2040, 1680);
-  }
+  const addMgNest = (x: number, y: number, facing = Math.PI) => {
+    addCover({
+      kind: 'mg_nest',
+      x,
+      y,
+      radius: 24,
+      facing,
+      hp: 780,
+      maxHp: 780,
+      protection: 0.74,
+      directional: false,
+      blocksSight: false,
+      destroyed: false,
+      fireCooldown: 0,
+    });
+  };
 
-  // Steep Faceted Rock Ridges & Narrow Mountain Passes (impassable cliff walls & LoS blockers)
-  const rockRidgeSegs: Array<[number, number, number, number]> =
-    mapId === 'desert_ridge'
-      ? [
-          // Twin canyon cliff walls pinching the central pass + steep plateau cliffs (leaving clear armored ramps!)
-          [1430, 1340, 1535, 1445],
-          [1665, 1755, 1775, 1865],
-          [1250, 1650, 1390, 1730],
-          [1810, 1470, 1955, 1550],
-          [870, 1530, 1020, 1580],
-          [2170, 1630, 2320, 1680],
-        ]
-      : mapId === 'eastern_trenches'
-        ? [
-            // Rocky glacial outcrops pinching the northern village flank & southern quarry approach
-            [1280, 1320, 1390, 1380],
-            [1890, 1790, 2005, 1860],
-          ]
-        : mapId === 'river_crossing'
-          ? [
-              // Steep rocky bluffs guarding north & south riverbank overlooks
-              [960, 1680, 1085, 1740],
-              [2090, 1450, 2220, 1520],
-            ]
-          : mapId === 'rail_yard'
-            ? [
-                // Quarry cut rock retaining ledges on outer flanks
-                [980, 1490, 1110, 1575],
-                [2080, 1610, 2210, 1695],
-              ]
-            : [
-                // Urban concrete overpass abutment / rocky park bluff
-                [1220, 1760, 1335, 1825],
-                [1890, 1360, 2005, 1425],
-              ];
-  for (const [x1, y1, x2, y2] of rockRidgeSegs) {
-    const mx = ((x1 + x2) * 0.5) * S;
-    const my = ((y1 + y2) * 0.5) * S;
-    if (isPointInDeepWater(mx, my, waterZones, [], true, riverIslands)) continue;
+  const addHedgerow = (x1: number, y1: number, x2: number, y2: number) => {
+    addCover({
+      kind: 'hedgerow',
+      x: x1,
+      y: y1,
+      x2,
+      y2,
+      radius: 18,
+      hp: 420,
+      maxHp: 420,
+      protection: 0.56,
+      directional: true,
+      blocksSight: true,
+      destroyed: false,
+    });
+  };
+
+  const addRockRidge = (x1: number, y1: number, x2: number, y2: number) => {
     addCover({
       kind: 'rock_ridge',
-      x: x1 * S,
-      y: y1 * S,
-      x2: x2 * S,
-      y2: y2 * S,
+      x: x1,
+      y: y1,
+      x2,
+      y2,
       radius: 26,
       hp: 99999,
       maxHp: 99999,
@@ -963,70 +1195,561 @@ export function generateMap(mapId: MapId): MapData {
       blocksSight: true,
       destroyed: false,
     });
-  }
+  };
 
-  // Elevated Rail Embankments & Sunken Road Cuts (funneling armor to graded crossings & offering defilade)
-  const embankmentSegs: Array<[number, number, number, number]> =
-    mapId === 'rail_yard'
-      ? [
-          [740, 1100, 1280, 1640],
-          [1480, 1840, 2120, 2480],
-          [1100, 740, 1640, 1280],
-          [1840, 1480, 2480, 2120],
-        ]
-      : mapId === 'eastern_trenches'
-        ? [
-            [1380, 1340, 1520, 1480],
-            [1720, 1680, 1860, 1820],
-          ]
-        : [
-            [1320, 1520, 1440, 1640],
-            [1760, 1560, 1880, 1680],
-          ];
-  for (const [x1, y1, x2, y2] of embankmentSegs) {
-    const mx = ((x1 + x2) * 0.5) * S;
-    const my = ((y1 + y2) * 0.5) * S;
-    if (isPointInDeepWater(mx, my, waterZones, [], true, riverIslands)) continue;
+  const addEmbankment = (x1: number, y1: number, x2: number, y2: number, sunken = false) => {
     addCover({
-      kind: 'embankment',
-      x: x1 * S,
-      y: y1 * S,
-      x2: x2 * S,
-      y2: y2 * S,
-      radius: 18,
-      hp: 9999,
-      maxHp: 9999,
-      protection: 0.68,
+      kind: sunken ? 'sunken_road' : 'embankment',
+      x: x1,
+      y: y1,
+      x2,
+      y2,
+      radius: 24,
+      hp: 99999,
+      maxHp: 99999,
+      protection: sunken ? 0.62 : 0.66,
       directional: true,
       blocksSight: false,
       destroyed: false,
     });
+  };
+
+  const addRailcar = (x: number, y: number) => {
+    addCover({
+      kind: 'railcar',
+      x,
+      y,
+      radius: 34,
+      width: 30,
+      height: 82,
+      hp: 620,
+      maxHp: 620,
+      protection: 0.74,
+      directional: true,
+      blocksSight: true,
+      destroyed: false,
+    });
+  };
+
+  const addFuelTank = (x: number, y: number) => {
+    addCover({
+      kind: 'fuel_tank',
+      x,
+      y,
+      radius: 24,
+      hp: 260,
+      maxHp: 260,
+      protection: 0.52,
+      directional: false,
+      blocksSight: true,
+      destroyed: false,
+      volatileFuel: true,
+    });
+  };
+
+  const addCrater = (x: number, y: number, radius = 26) => {
+    addCover({
+      kind: 'crater',
+      x,
+      y,
+      radius,
+      hp: 99999,
+      maxHp: 99999,
+      protection: 0.56,
+      directional: false,
+      blocksSight: false,
+      destroyed: false,
+    });
+  };
+
+  const placeBuilding = (
+    style: BuildingStyle,
+    x: number,
+    y: number,
+    overrides?: Partial<Omit<CoverObject, 'id' | 'kind'>>
+  ) => {
+    if (x < 200 || x > WORLD_W - 200 || y < 200 || y > WORLD_H - 200) return;
+    if (nearImportantHq(x, y, 170)) return;
+    if (isPointInDeepWater(x, y, waterZones, bridges, true, riverIslands)) return;
+    // Avoid overlapping already placed buildings
+    const spec = createBuildingCoverSpec(style, x, y, overrides);
+    const minSep = Math.max(spec.width ?? 64, spec.height ?? 56) * 0.55;
+    for (const c of covers) {
+      if (c.kind === 'building') {
+        const cSep = Math.max(c.width ?? 64, c.height ?? 56) * 0.55;
+        if (Math.hypot(c.x - x, c.y - y) < (minSep + cSep) * 0.88) return;
+      }
+    }
+    addCover(spec);
+  };
+
+  // =========================================================================
+  // 6. DENSE PRE-PLACED ARCHITECTURE (~120 BUILDINGS ACROSS 6 DISTRICTS)
+  //    Showcases all 39 core + 36 newly rendered archetypes naturally!
+  // =========================================================================
+
+  // --- A. Western Hamlet (Ivanivske Outskirts) & Logistics Staging (x: 420..1360) ---
+  placeBuilding('checkpoint', 1350, 3040, { isCheckpoint: true });
+  placeBuilding('checkpoint', 1350, 920, { isCheckpoint: true });
+  placeBuilding('field_hospital', 1020, 2940);
+  placeBuilding('motor_pool', 1040, 3360);
+  placeBuilding('ammo_dump', 980, 3620);
+  placeBuilding('fuel_depot', 1120, 2660);
+  placeBuilding('gas_station', 1320, 3260);
+  placeBuilding('cafe', 1310, 2860);
+  placeBuilding('corner_shop', 1310, 3440);
+  placeBuilding('village_house', 1180, 2420);
+  placeBuilding('house_stone', 1290, 2340);
+  placeBuilding('barn_red', 1020, 2240);
+  placeBuilding('barn', 880, 1980);
+  placeBuilding('stable', 1140, 1880);
+  placeBuilding('tractor_shed', 920, 1740);
+  placeBuilding('greenhouse', 1240, 1680);
+  placeBuilding('granary', 860, 1280);
+  placeBuilding('water_tower', 1180, 1260);
+  placeBuilding('windmill', 1020, 1460);
+  placeBuilding('haystack', 680, 1820);
+  placeBuilding('haystack', 640, 2360);
+  placeBuilding('chapel', 1240, 3860);
+  placeBuilding('village_house', 1120, 3980);
+  placeBuilding('house_stone', 1280, 4120);
+  placeBuilding('villa', 1120, 4280);
+  placeBuilding('barn_red', 920, 4440);
+  placeBuilding('stable', 1220, 4660);
+  placeBuilding('tractor_shed', 1040, 4740);
+  placeBuilding('village_house', 1260, 5140);
+  placeBuilding('house_stone', 1080, 5260);
+  placeBuilding('silo', 1260, 680);
+  placeBuilding('granary', 1060, 740);
+
+  // --- B. North Urban Micro-District (Soviet Slab High-Rises, x: 1620..3360, y: 1180..1940) ---
+  placeBuilding('slab_block', 1780, 1340);
+  placeBuilding('slab_block', 2080, 1340);
+  placeBuilding('point_block', 2360, 1320);
+  placeBuilding('l_apartment', 1780, 1620);
+  placeBuilding('courtyard', 2120, 1640);
+  placeBuilding('school', 2380, 1640);
+  placeBuilding('tenement', 1780, 1880);
+  placeBuilding('supermarket', 2120, 1900);
+  placeBuilding('parking_garage', 2400, 1900);
+  // NE urban pocket near M-03 bridge
+  placeBuilding('office_block', 2840, 1320);
+  placeBuilding('office_glass', 3120, 1340);
+  placeBuilding('slab_block', 2860, 1640);
+  placeBuilding('ruin_corner', 3180, 1640);
+  placeBuilding('tenement', 2860, 1880);
+  placeBuilding('ruin_shell', 3220, 1880);
+  placeBuilding('gas_station', 3320, 1180);
+  // North highway fringe
+  placeBuilding('auto_garage', 1840, 820);
+  placeBuilding('warehouse', 2140, 800);
+  placeBuilding('bus_depot', 2980, 820);
+
+  // --- C. Central Civic Core & Downtown Bakhmut (x: 1620..3380, y: 2220..3960) ---
+  // North of Central Boulevard (y: 2240..2980)
+  placeBuilding('hotel', 1780, 2360);
+  placeBuilding('l_apartment', 2100, 2360);
+  placeBuilding('hospital', 2400, 2380);
+  placeBuilding('fire_station', 1760, 2660);
+  placeBuilding('bank', 2040, 2680);
+  placeBuilding('library', 2360, 2700);
+  placeBuilding('police_station', 1780, 2940);
+  placeBuilding('town_hall', 2140, 2940);
+  placeBuilding('metro_entrance', 2460, 2980);
+  // East of Civic Avenue (Central Square to Riverbank)
+  placeBuilding('church', 2880, 2360);
+  placeBuilding('bazaar', 3160, 2380);
+  placeBuilding('market_row', 2880, 2680);
+  placeBuilding('courtyard', 3180, 2700);
+  placeBuilding('office_glass', 2880, 2960);
+  placeBuilding('corner_shop', 3180, 2980);
+  placeBuilding('ruin_corner', 3390, 2960);
+  // South of Central Boulevard (y: 3300..3980)
+  placeBuilding('stadium', 1860, 3480);
+  placeBuilding('gymnasium', 2220, 3420);
+  placeBuilding('clinic', 2440, 3420);
+  placeBuilding('point_block', 2200, 3720);
+  placeBuilding('l_apartment', 2440, 3740);
+  placeBuilding('bathhouse', 1760, 3860);
+  placeBuilding('cafe', 2020, 3920);
+  placeBuilding('tenement', 2880, 3360);
+  placeBuilding('slab_block', 3200, 3380);
+  placeBuilding('mosque', 2900, 3660);
+  placeBuilding('ruin_shell', 3240, 3680);
+  placeBuilding('prison', 2880, 3940);
+  placeBuilding('ruin_corner', 3240, 3940);
+
+  // --- D. Southern Residential & Rail Approach Quarter (x: 1620..3360, y: 4260..5400) ---
+  placeBuilding('courtyard', 1800, 4360);
+  placeBuilding('slab_block', 2140, 4360);
+  placeBuilding('school', 2420, 4380);
+  placeBuilding('tenement', 1820, 4680);
+  placeBuilding('corner_shop', 2120, 4680);
+  placeBuilding('auto_garage', 2400, 4680);
+  placeBuilding('l_apartment', 2880, 4360);
+  placeBuilding('point_block', 3180, 4360);
+  placeBuilding('villa', 2880, 4680);
+  placeBuilding('mosque_shrine', 3180, 4680);
+  placeBuilding('ruin_shell', 3360, 4740);
+  placeBuilding('warehouse', 1940, 5140);
+  placeBuilding('bus_depot', 2320, 5160);
+  placeBuilding('village_house', 2920, 5160);
+  placeBuilding('house_stone', 3180, 5180);
+
+  // --- E. Eastern Heavy Industrial, AZOM Metalworks & Rail Yard (x: 3960..4840, y: 760..3020) ---
+  placeBuilding('lighthouse', 3840, 620); // River navigation beacon
+  placeBuilding('watchtower', 4020, 820);
+  placeBuilding('silo', 4560, 780);
+  placeBuilding('factory', 4620, 1280);
+  placeBuilding('mine_headframe', 4640, 1620);
+  placeBuilding('brick_kiln', 4620, 1900);
+  placeBuilding('refinery_tower', 4060, 1340);
+  placeBuilding('fuel_depot', 4060, 1680);
+  placeBuilding('power_substation', 4060, 1940);
+  placeBuilding('train_station', 4130, 2320);
+  placeBuilding('warehouse', 4600, 2320);
+  placeBuilding('hangar', 4620, 2660);
+  placeBuilding('container_stack', 4540, 2940);
+  placeBuilding('scrapyard', 4060, 2660);
+  placeBuilding('sawmill', 4060, 2940);
+  placeBuilding('comms_station', 4760, 2960);
+
+  // --- F. Eastern Suburbs, Monastery Ridge & Military Command Heights (x: 4020..5920) ---
+  // NE Command Heights (fortified military complex)
+  placeBuilding('command_post', 5540, 1340);
+  placeBuilding('barracks', 5340, 1520);
+  placeBuilding('armory', 5720, 1540);
+  placeBuilding('control_tower', 5540, 1680);
+  placeBuilding('ammo_dump', 5240, 1220);
+  placeBuilding('motor_pool', 5200, 1780);
+  placeBuilding('watchtower', 5060, 1120);
+  // Eastern Suburbs (Zabakhmutka private sector, y: 3260..4820)
+  placeBuilding('ruin_corner', 4040, 3320);
+  placeBuilding('ruin_shell', 4040, 3620);
+  placeBuilding('village_house', 4540, 3360);
+  placeBuilding('house_stone', 4740, 3380);
+  placeBuilding('villa', 4540, 3640);
+  placeBuilding('clinic', 4760, 3680);
+  placeBuilding('ruin_shell', 4520, 3920);
+  placeBuilding('corner_shop', 4740, 3940);
+  placeBuilding('village_house', 4080, 4340);
+  placeBuilding('ruin_corner', 4080, 4660);
+  placeBuilding('minaret', 4560, 4380);
+  placeBuilding('mausoleum', 4740, 4440);
+  placeBuilding('village_house', 4560, 4700);
+  placeBuilding('house_stone', 4760, 4720);
+  // SE Monastery Ridge & Southern Bastion
+  placeBuilding('monastery', 5480, 4540);
+  placeBuilding('barracks', 5320, 5200);
+  placeBuilding('field_hospital', 5620, 5240);
+  placeBuilding('armory', 5140, 5360);
+  placeBuilding('checkpoint', 5060, 3040, { isCheckpoint: true });
+  placeBuilding('checkpoint', 5060, 4840, { isCheckpoint: true });
+  placeBuilding('comms_station', 5580, 2940);
+  placeBuilding('watchtower', 5620, 3320);
+
+  // =========================================================================
+  // 7. RAILCARS, FUEL TANKS, QUARRY CLIFFS & EMBANKMENTS
+  // =========================================================================
+  for (const ry of [1340, 1520, 1760, 2140, 2480, 2740, 3440, 3860, 4460]) {
+    addRailcar(4260, ry);
+  }
+  for (const ry of [1440, 1980, 2600]) {
+    addRailcar(4390, ry);
+  }
+  addFuelTank(4120, 1520);
+  addFuelTank(4150, 1760);
+  addFuelTank(4180, 1520);
+  addFuelTank(4210, 1760);
+  addFuelTank(4720, 2140);
+  addFuelTank(4785, 2140);
+  addFuelTank(1180, 2560);
+  addFuelTank(1380, 3340);
+
+  // Quarry rock ridges flanking NE heights, SE Monastery Ridge & NW overlook
+  addRockRidge(5780, 1140, 6020, 1340);
+  addRockRidge(5780, 4280, 6020, 4520);
+  addRockRidge(5180, 4780, 5420, 4840);
+  addRockRidge(720, 1380, 960, 1280);
+  addRockRidge(2920, 540, 3220, 560);
+
+  // Rail & road sunken cuts / embankments
+  addEmbankment(4200, 1120, 4200, 1940, false);
+  addEmbankment(4200, 3280, 4200, 4040, false);
+  addEmbankment(1560, 3050, 1980, 3050, true);
+  addEmbankment(3460, 1140, 3460, 1840, false);
+
+  // =========================================================================
+  // 8. LAYERED EASTERN FRONT TRENCH NETWORKS, WIRE, TEETH & BARRICADES
+  // =========================================================================
+  // Primary Eastern Zig-Zag Trench Belt (North -> South along x: 5160..5420)
+  addZigZagTrenchLine([
+    { x: 5160, y: 1220 },
+    { x: 5260, y: 1460 },
+    { x: 5140, y: 1720 },
+    { x: 5280, y: 1960 },
+  ]);
+  addZigZagTrenchLine([
+    { x: 5240, y: 2220 },
+    { x: 5360, y: 2480 },
+    { x: 5200, y: 2740 },
+    { x: 5340, y: 2980 },
+  ]);
+  addZigZagTrenchLine([
+    { x: 5260, y: 3280 },
+    { x: 5390, y: 3540 },
+    { x: 5220, y: 3800 },
+    { x: 5360, y: 4040 },
+  ]);
+  addZigZagTrenchLine([
+    { x: 5180, y: 4280 },
+    { x: 5310, y: 4540 },
+    { x: 5160, y: 4780 },
+  ]);
+
+  // Secondary Eastern Support Trench Line (x: 5540..5680)
+  addZigZagTrenchLine([
+    { x: 5560, y: 2340 },
+    { x: 5660, y: 2660 },
+    { x: 5540, y: 2940 },
+  ]);
+  addZigZagTrenchLine([
+    { x: 5560, y: 3360 },
+    { x: 5680, y: 3680 },
+    { x: 5560, y: 3980 },
+  ]);
+
+  // Western Shelterbelt Defensive Trenches (facing East along farmland tree rows)
+  addZigZagTrenchLine([
+    { x: 1320, y: 1340 },
+    { x: 1240, y: 1620 },
+    { x: 1340, y: 1880 },
+  ]);
+  addZigZagTrenchLine([
+    { x: 1320, y: 2320 },
+    { x: 1220, y: 2600 },
+    { x: 1320, y: 2840 },
+  ]);
+  addZigZagTrenchLine([
+    { x: 1320, y: 3440 },
+    { x: 1220, y: 3720 },
+    { x: 1320, y: 3980 },
+  ]);
+
+  // Riverbank Bridgehead Trenches (both East & West sides)
+  addTrench(3410, 900, 3410, 1140);
+  addTrench(3860, 900, 3860, 1140);
+  addTrench(3470, 3000, 3470, 3280);
+  addTrench(3960, 3000, 3960, 3280);
+  addTrench(3410, 4780, 3410, 5040);
+  addTrench(3860, 4780, 3860, 5040);
+
+  // Dugouts, Pillboxes, MG Nests & Drone Nets
+  addDugout(5290, 1580, Math.PI);
+  addDugout(5340, 2600, Math.PI);
+  addDugout(5360, 3660, Math.PI);
+  addDugout(5290, 4640, Math.PI);
+  addDugout(1260, 1620, 0);
+  addDugout(1240, 2600, 0);
+  addDugout(1240, 3720, 0);
+
+  addPillbox(5100, 1080, Math.PI);
+  addPillbox(5120, 3220, Math.PI);
+  addPillbox(5100, 4840, Math.PI);
+  addPillbox(3920, 3220, Math.PI);
+  addPillbox(3450, 3040, 0);
+  addPillbox(1560, 3040, 0);
+
+  addMgNest(5180, 2360, Math.PI);
+  addMgNest(5180, 3440, Math.PI);
+  addMgNest(3940, 2040, Math.PI);
+  addMgNest(3460, 2040, 0);
+  addMgNest(1560, 1100, 0);
+
+  addDroneNet(5260, 2500, 5360, 2680);
+  addDroneNet(5260, 3560, 5360, 3740);
+  addDroneNet(1220, 2520, 1300, 2680);
+
+  // Barbed wire & Surovikin-style Dragon's Teeth anti-tank lines
+  addWire(5040, 1320, 5040, 1920);
+  addWire(5080, 2240, 5080, 2960);
+  addWire(5080, 3320, 5080, 4000);
+  addWire(5040, 4320, 5040, 4820);
+  addDragonsTeeth(5020, 2120, 5020, 2920);
+  addDragonsTeeth(5020, 3340, 5020, 4020);
+  addDragonsTeeth(1560, 2180, 1560, 2860);
+  addDragonsTeeth(1560, 3340, 1560, 3980);
+
+  // Urban street sandbag barricades & industrial compound walls
+  addSandbag(2540, 3060, 2700, 3060);
+  addSandbag(2540, 3220, 2700, 3220);
+  addSandbag(2540, 1980, 2700, 1980);
+  addSandbag(2540, 4200, 2700, 4200);
+  addSandbag(3480, 3060, 3540, 3220);
+  addSandbag(3920, 3060, 3980, 3220);
+  addWall(4460, 1140, 4820, 1140);
+  addWall(4460, 2980, 4820, 2980);
+  addWall(1960, 2840, 2320, 2840);
+  addWall(1680, 3260, 2060, 3260);
+  addWall(5320, 4380, 5660, 4380);
+
+  // Pre-laid defensive mine belts in no-man's-land (never on HQ or bridges)
+  const mineCoords: Array<[number, number, 'at_mine' | 'ap_mine', 'enemy' | 'player']> = [
+    [5000, 2320, 'at_mine', 'enemy'],
+    [5000, 2580, 'at_mine', 'enemy'],
+    [5000, 2840, 'ap_mine', 'enemy'],
+    [5000, 3440, 'at_mine', 'enemy'],
+    [5000, 3720, 'ap_mine', 'enemy'],
+    [5000, 3940, 'at_mine', 'enemy'],
+    [5000, 4460, 'at_mine', 'enemy'],
+    [3920, 1980, 'ap_mine', 'enemy'],
+    [3920, 5680, 'ap_mine', 'enemy'],
+    [1540, 2440, 'at_mine', 'player'],
+    [1540, 3620, 'at_mine', 'player'],
+  ];
+  for (const [mx, my, kind, team] of mineCoords) {
+    initialMines.push({ kind, x: mx, y: my, team });
   }
 
-  const sunkenRoadSegs: Array<[number, number, number, number]> =
-    mapId === 'desert_ridge'
-      ? [
-          // Sunken desert wadi cut along central highway approach
-          [1240, 1960, 1420, 1780],
-          [1780, 1420, 1960, 1240],
-        ]
-      : [
-          [1140, 2060, 1310, 1890],
-          [1890, 1310, 2060, 1140],
-        ];
-  for (const [x1, y1, x2, y2] of sunkenRoadSegs) {
-    const mx = ((x1 + x2) * 0.5) * S;
-    const my = ((y1 + y2) * 0.5) * S;
-    if (isPointInDeepWater(mx, my, waterZones, [], true, riverIslands)) continue;
+  // =========================================================================
+  // 9. SIGNATURE DONBAS TREE SHELTERBELTS, GROVES, HEDGEROWS & SHELL CRATERS
+  // =========================================================================
+  const addForestBelt = (
+    id: string,
+    x: number,
+    y: number,
+    rx: number,
+    ry: number,
+    rotation: number,
+    treeCount: number
+  ) => {
+    const trees: Array<{ x: number; y: number; r: number }> = [];
+    const cosR = Math.cos(rotation);
+    const sinR = Math.sin(rotation);
+    for (let i = 0; i < treeCount; i++) {
+      const a = rand() * Math.PI * 2;
+      const rad = Math.sqrt(rand()) * 0.88;
+      const lx = Math.cos(a) * rx * rad;
+      const ly = Math.sin(a) * ry * rad;
+      const tx = x + lx * cosR - ly * sinR;
+      const ty = y + lx * sinR + ly * cosR;
+      if (isPointInDeepWater(tx, ty, waterZones, bridges, true, riverIslands)) continue;
+      if (isPointOnRoad(tx, ty, roads)) continue;
+      trees.push({ x: tx, y: ty, r: 16 + rand() * 14 });
+    }
+    forests.push({ id, x, y, rx, ry, rotation, trees });
+  };
+
+  // Western Agricultural Poplar/Pine Shelterbelts (iconic linear field dividers!)
+  addForestBelt('belt_nw_h1', 740, 820, 420, 52, 0.01, 22);
+  addForestBelt('belt_nw_h2', 740, 1960, 420, 50, -0.01, 22);
+  addForestBelt('belt_nw_v1', 740, 1460, 54, 340, 0.0, 20);
+  addForestBelt('belt_w_h3', 660, 2940, 360, 48, 0.0, 18);
+  addForestBelt('belt_sw_h1', 740, 3360, 420, 50, 0.01, 20);
+  addForestBelt('belt_sw_h2', 740, 4120, 420, 52, -0.01, 22);
+  addForestBelt('belt_sw_v1', 760, 4560, 56, 320, 0.0, 18);
+  addForestBelt('belt_sw_woods', 560, 5440, 280, 220, 0.14, 24);
+  addForestBelt('belt_nw_woods', 440, 480, 260, 200, -0.1, 22);
+
+  // Urban Central Park & River Riparian Woods
+  addForestBelt('grove_central_park', 2460, 2680, 150, 130, 0.05, 14);
+  addForestBelt('grove_n_river_w', 3430, 1520, 95, 290, 0.06, 20);
+  addForestBelt('grove_n_river_e', 3850, 740, 110, 240, -0.05, 18);
+  addForestBelt('grove_c_river_e', 3910, 2620, 95, 280, 0.04, 18);
+  addForestBelt('grove_s_river_w', 3440, 4340, 105, 280, -0.06, 18);
+  addForestBelt('grove_s_river_e', 3880, 5340, 130, 290, 0.08, 22);
+
+  // Eastern Trench-Line Treelines & Ridge Copses
+  addForestBelt('belt_ne_woods', 5720, 620, 310, 220, -0.08, 26);
+  addForestBelt('belt_e_shelter_n', 5780, 2120, 340, 54, 0.02, 18);
+  addForestBelt('belt_e_shelter_s', 5780, 3960, 340, 54, -0.02, 18);
+  addForestBelt('belt_se_woods', 5820, 5680, 320, 240, 0.12, 26);
+  addForestBelt('belt_n_highway', 2220, 420, 380, 60, 0.0, 20);
+  addForestBelt('belt_s_fields', 2240, 5680, 380, 64, 0.01, 20);
+
+  // Farm & Suburb Hedgerows
+  addHedgerow(340, 1220, 640, 1220);
+  addHedgerow(340, 2260, 640, 2260);
+  addHedgerow(340, 3780, 640, 3780);
+  addHedgerow(4460, 3240, 4820, 3240);
+  addHedgerow(4460, 4220, 4820, 4220);
+
+  // Destructible standing trees along the 21 shelterbelts, parks, and riverbanks
+  for (const belt of forests) {
+    const count = 4;
+    for (let ti = 0; ti < count; ti++) {
+      const ang = rand() * Math.PI * 2;
+      const distR = Math.sqrt(rand()) * 0.78;
+      const tx = belt.x + Math.cos(ang) * belt.rx * distR;
+      const ty = belt.y + Math.sin(ang) * belt.ry * distR;
+      if (tx < 220 || tx > WORLD_W - 220 || ty < 220 || ty > WORLD_H - 220) continue;
+      if (isPointInDeepWater(tx, ty, waterZones, bridges, true, riverIslands)) continue;
+      if (isPointOnRoad(tx, ty, roads)) continue;
+      if (nearImportantHq(tx, ty, 240)) continue;
+      if (covers.some((c) => c.kind === 'building' && Math.hypot(c.x - tx, c.y - ty) < 85)) continue;
+      addCover({
+        kind: 'tree',
+        x: tx,
+        y: ty,
+        radius: 17 + rand() * 5,
+        hp: 210,
+        maxHp: 210,
+        protection: 0.36,
+        directional: false,
+        blocksSight: false,
+        destroyed: false,
+      });
+    }
+  }
+
+  // Splintered fallen trees & artillery craters along active frontline corridors
+  for (let i = 0; i < 42; i++) {
+    const scar = shellScarZones[i % shellScarZones.length];
+    const ang = rand() * Math.PI * 2;
+    const distR = Math.sqrt(rand()) * 0.85;
+    const cx = scar.x + Math.cos(ang) * scar.rx * distR;
+    const cy = scar.y + Math.sin(ang) * scar.ry * distR;
+    if (isPointInDeepWater(cx, cy, waterZones, bridges, true, riverIslands)) continue;
+    if (isPointOnRoad(cx, cy, roads)) continue;
+    if (nearImportantHq(cx, cy, 240)) continue;
+    addCrater(cx, cy, 22 + rand() * 18);
+    if (i % 5 === 0) {
+      addCover({
+        kind: 'fallen_tree',
+        x: cx + 24,
+        y: cy - 12,
+        x2: cx + 68,
+        y2: cy + 14,
+        radius: 14,
+        hp: 260,
+        maxHp: 260,
+        protection: 0.44,
+        directional: true,
+        blocksSight: false,
+        destroyed: false,
+      });
+    }
+  }
+
+  // Roadside sunken drainage ditches along highways and rural causeways
+  const roadsideDitches: Array<[number, number, number, number]> = [
+    [980, 955, 1340, 955],
+    [1860, 1085, 2240, 1085],
+    [4380, 960, 4760, 960],
+    [1040, 3060, 1380, 3060],
+    [1540, 4860, 1920, 4860],
+    [4120, 4990, 4520, 4990],
+  ];
+  for (const [x1, y1, x2, y2] of roadsideDitches) {
     addCover({
-      kind: 'sunken_road',
-      x: x1 * S,
-      y: y1 * S,
-      x2: x2 * S,
-      y2: y2 * S,
-      radius: 22,
-      hp: 9999,
-      maxHp: 9999,
+      kind: 'ditch',
+      x: x1,
+      y: y1,
+      x2,
+      y2,
+      radius: 18,
+      hp: 99999,
+      maxHp: 99999,
       protection: 0.58,
       directional: false,
       blocksSight: false,
@@ -1034,367 +1757,18 @@ export function generateMap(mapId: MapId): MapData {
     });
   }
 
-  // Linear Hedgerows (concealing & sight-blocking) & Sunken Ditches (recessed vehicle-passable ground cover)
-  const hedgerowSegs: Array<[number, number, number, number]> =
-    mapId === 'desert_ridge'
-      ? [
-          [920, 1680, 1100, 1560],
-          [2080, 1480, 2260, 1360],
-          [1480, 1960, 1660, 1840],
-        ]
-      : [
-          [900, 1740, 1080, 1600],
-          [1160, 2320, 1360, 2180],
-          [1980, 920, 2160, 1060],
-          [2140, 1480, 2320, 1340],
-          [1440, 1160, 1600, 1040],
-          [1640, 2220, 1820, 2100],
-        ];
-  for (const [x1, y1, x2, y2] of hedgerowSegs) {
-    const mx = ((x1 + x2) * 0.5) * S;
-    const my = ((y1 + y2) * 0.5) * S;
-    if (isPointInDeepWater(mx, my, waterZones, [], true, riverIslands)) continue;
-    addCover({
-      kind: 'hedgerow',
-      x: x1 * S,
-      y: y1 * S,
-      x2: x2 * S,
-      y2: y2 * S,
-      radius: 14,
-      hp: 210,
-      maxHp: 210,
-      protection: 0.54,
-      directional: true,
-      blocksSight: true,
-      destroyed: false,
-    });
-  }
-
-  const ditchSegs: Array<[number, number, number, number]> = [
-    [1360, 1880, 1520, 1720],
-    [1700, 1420, 1860, 1260],
-    [1040, 1120, 1180, 980],
-    [2020, 2180, 2160, 2040],
-    [1560, 1660, 1690, 1530],
-  ];
-  for (const [x1, y1, x2, y2] of ditchSegs) {
-    const mx = ((x1 + x2) * 0.5) * S;
-    const my = ((y1 + y2) * 0.5) * S;
-    if (isPointInDeepWater(mx, my, waterZones, [], true, riverIslands)) continue;
-    addCover({
-      kind: 'ditch',
-      x: x1 * S,
-      y: y1 * S,
-      x2: x2 * S,
-      y2: y2 * S,
-      radius: 17,
-      hp: 9999,
-      maxHp: 9999,
-      protection: 0.62,
-      directional: false,
-      blocksSight: false,
-      destroyed: false,
-    });
-  }
-
-  // Armor-Trapping Marshlands & Deep Mud Bogs (slow heavy vehicles to ~0.35x while infantry wade at ~0.68x)
-  const marshSpecs: Array<{ x: number; y: number; rx: number; ry: number; rot: number }> =
-    mapId === 'eastern_trenches'
-      ? [
-          // Wide central marsh bog forcing armor onto N/S causeways while infantry wade flanks
-          { x: 1580, y: 1360, rx: 310, ry: 185, rot: 0.35 },
-          { x: 1640, y: 1840, rx: 280, ry: 170, rot: -0.3 },
-          { x: 1080, y: 1760, rx: 230, ry: 145, rot: 0.25 },
-          { x: 2140, y: 1420, rx: 235, ry: 150, rot: -0.25 },
-        ]
-      : mapId === 'river_crossing'
-        ? [
-            // Floodplain reed marshes flanking both approaches & southern infantry ford
-            { x: 1320, y: 2040, rx: 260, ry: 165, rot: 0.4 },
-            { x: 1880, y: 1140, rx: 265, ry: 165, rot: -0.35 },
-            { x: 1960, y: 2180, rx: 250, ry: 155, rot: 0.2 },
-          ]
-        : mapId === 'desert_ridge'
-          ? [
-              // Salt-flat mud alkali basin off the southern wadi
-              { x: 1660, y: 2080, rx: 230, ry: 140, rot: -0.2 },
-              { x: 1520, y: 1100, rx: 220, ry: 135, rot: 0.2 },
-            ]
-          : mapId === 'rail_yard'
-            ? [
-                // Flooded industrial drainage retention basins outside the freight embankments
-                { x: 1320, y: 2160, rx: 225, ry: 145, rot: 0.3 },
-                { x: 1920, y: 1040, rx: 225, ry: 145, rot: -0.3 },
-              ]
-            : [
-                // Flooded park retention pond & low drainage marsh on urban outskirts
-                { x: 1340, y: 2240, rx: 215, ry: 135, rot: 0.25 },
-                { x: 1920, y: 980, rx: 215, ry: 135, rot: -0.25 },
-              ];
-  const marshes: MarshZone[] = marshSpecs.map((m, idx) => ({
-    id: `marsh_${idx + 1}`,
-    x: m.x * S,
-    y: m.y * S,
-    rx: m.rx,
-    ry: m.ry,
-    rotation: m.rot,
-  }));
-
-  // Elevation Hills & Commanding Rocky Plateaus (vision +20%/+30%, weapon range +10%/+15%, hull-down cover)
-  const hillSpecs: Array<{
-    x: number;
-    y: number;
-    rx: number;
-    ry: number;
-    tier: 1 | 2;
-    isPlateau?: boolean;
-  }> =
-    mapId === 'desert_ridge'
-      ? [
-          { x: 1380, y: 1580, rx: 330, ry: 235, tier: 2, isPlateau: true },
-          { x: 1820, y: 1620, rx: 340, ry: 240, tier: 2, isPlateau: true },
-          { x: 960, y: 1440, rx: 290, ry: 210, tier: 2, isPlateau: true },
-          { x: 2220, y: 1760, rx: 290, ry: 215, tier: 2, isPlateau: true },
-          { x: 2160, y: 780, rx: 260, ry: 190, tier: 2, isPlateau: true },
-          { x: 980, y: 2420, rx: 260, ry: 190, tier: 1 },
-        ]
-      : mapId === 'river_crossing'
-        ? [
-            { x: 1080, y: 1780, rx: 280, ry: 200, tier: 2, isPlateau: true },
-            { x: 2060, y: 1380, rx: 290, ry: 210, tier: 2, isPlateau: true },
-            { x: 1460, y: 780, rx: 250, ry: 190, tier: 1 },
-            { x: 1780, y: 2360, rx: 260, ry: 195, tier: 1 },
-            { x: 2360, y: 840, rx: 240, ry: 185, tier: 2 },
-          ]
-        : [
-            { x: 1320, y: 1360, rx: 280, ry: 200, tier: 2, isPlateau: true },
-            { x: 1880, y: 1840, rx: 290, ry: 210, tier: 2, isPlateau: true },
-            { x: 920, y: 1920, rx: 250, ry: 185, tier: 1 },
-            { x: 2260, y: 1240, rx: 260, ry: 190, tier: 2 },
-            { x: 2380, y: 680, rx: 240, ry: 180, tier: 1 },
-            { x: 820, y: 2520, rx: 240, ry: 180, tier: 1 },
-          ];
-  const hills: ElevationHill[] = hillSpecs.map((h, idx) => ({
-    id: `hill_${idx + 1}`,
-    x: h.x * S,
-    y: h.y * S,
-    rx: h.rx,
-    ry: h.ry,
-    tier: h.tier,
-    isPlateau: h.isPlateau,
-  }));
-
-  // Real Concealing Forest Groves (multi-tree canopy clusters granting infantry stealth & soft cover)
-  const forestSpecs: Array<{ x: number; y: number; rx: number; ry: number; rot: number }> =
-    mapId === 'eastern_trenches'
-      ? [
-          { x: 920, y: 1580, rx: 240, ry: 165, rot: 0.4 },
-          { x: 1360, y: 1180, rx: 230, ry: 160, rot: -0.3 },
-          { x: 1840, y: 2020, rx: 250, ry: 175, rot: 0.5 },
-          { x: 2240, y: 1420, rx: 240, ry: 170, rot: -0.45 },
-          { x: 1620, y: 1020, rx: 215, ry: 150, rot: 0.2 },
-          { x: 1560, y: 2260, rx: 225, ry: 155, rot: -0.25 },
-          { x: 2420, y: 1060, rx: 230, ry: 165, rot: 0.35 },
-          { x: 780, y: 2120, rx: 220, ry: 155, rot: -0.35 },
-        ]
-      : mapId === 'river_crossing'
-        ? [
-            { x: 840, y: 1820, rx: 240, ry: 165, rot: 0.3 },
-            { x: 1220, y: 2180, rx: 230, ry: 160, rot: -0.35 },
-            { x: 1960, y: 980, rx: 245, ry: 170, rot: 0.4 },
-            { x: 2360, y: 1480, rx: 235, ry: 165, rot: -0.25 },
-            { x: 1520, y: 2380, rx: 220, ry: 150, rot: 0.2 },
-            { x: 1660, y: 820, rx: 225, ry: 155, rot: -0.4 },
-          ]
-        : mapId === 'desert_ridge'
-          ? [
-              { x: 1120, y: 1660, rx: 190, ry: 135, rot: 0.25 },
-              { x: 2080, y: 1520, rx: 195, ry: 140, rot: -0.3 },
-              { x: 1560, y: 2160, rx: 185, ry: 130, rot: 0.4 },
-              { x: 1680, y: 1040, rx: 185, ry: 130, rot: -0.2 },
-              { x: 2320, y: 1120, rx: 190, ry: 135, rot: 0.15 },
-            ]
-          : [
-              { x: 960, y: 1640, rx: 215, ry: 150, rot: 0.3 },
-              { x: 1420, y: 1240, rx: 205, ry: 145, rot: -0.3 },
-              { x: 1860, y: 2040, rx: 215, ry: 150, rot: 0.45 },
-              { x: 2280, y: 1440, rx: 215, ry: 155, rot: -0.35 },
-              { x: 2380, y: 940, rx: 200, ry: 140, rot: 0.2 },
-              { x: 820, y: 2280, rx: 200, ry: 140, rot: -0.2 },
-            ];
-
-  const forests: ForestZone[] = [];
-  for (let fi = 0; fi < forestSpecs.length; fi++) {
-    const fs = forestSpecs[fi];
-    const fx = fs.x * S;
-    const fy = fs.y * S;
-    if (isPointInDeepWater(fx, fy, waterZones, [], true, riverIslands)) continue;
-    const trees: Array<{ x: number; y: number; r: number }> = [];
-    const targetTrees = mapId === 'desert_ridge' ? 14 : 22;
-    const cosR = Math.cos(fs.rot);
-    const sinR = Math.sin(fs.rot);
-    for (let t = 0; t < targetTrees; t++) {
-      const ang = rand() * Math.PI * 2;
-      const radFrac = Math.sqrt(rand()) * 0.86;
-      const lx = Math.cos(ang) * fs.rx * radFrac;
-      const ly = Math.sin(ang) * fs.ry * radFrac;
-      const tx = fx + lx * cosR - ly * sinR;
-      const ty = fy + lx * sinR + ly * cosR;
-      if (isPointOnRoad(tx, ty, roads) || isPointInDeepWater(tx, ty, waterZones, [], true, riverIslands)) continue;
-      trees.push({ x: tx, y: ty, r: 17 + rand() * 9 });
-    }
-    forests.push({
-      id: `forest_${fi + 1}`,
-      x: fx,
-      y: fy,
-      rx: fs.rx,
-      ry: fs.ry,
-      rotation: fs.rot,
-      trees,
-    });
-  }
-
-  // Sandbag walls / concrete barricades along road & approach lines
-  const sandbags: Array<[number, number, number, number]> =
-    mapId === 'river_crossing'
-      ? [
-          [940, 2260, 995, 2315],
-          [1390, 1790, 1440, 1840],
-          [1760, 1360, 1810, 1410],
-          [2210, 910, 2265, 965],
-          [900, 1280, 955, 1335],
-          [1280, 900, 1335, 955],
-          [2140, 1850, 2195, 1905],
-          [1900, 2130, 1955, 2185],
-        ]
-      : [
-          [940, 2260, 995, 2315],
-          [1180, 1990, 1235, 2045],
-          [2020, 1180, 2075, 1235],
-          [2210, 910, 2265, 965],
-          [1080, 1080, 1135, 1045],
-          [1240, 1220, 1285, 1170],
-          [1960, 1980, 2015, 1935],
-          [2080, 2130, 2135, 2080],
-          [1510, 1630, 1565, 1680],
-          [1635, 1510, 1690, 1560],
-          [2510, 680, 2565, 735],
-          [660, 2490, 715, 2545],
-        ];
-
-  for (const [x1, y1, x2, y2] of sandbags) {
-    const mx = ((x1 + x2) * 0.5) * S;
-    const my = ((y1 + y2) * 0.5) * S;
-    const dx = (x2 - x1) * 0.5;
-    const dy = (y2 - y1) * 0.5;
-    addCover({
-      kind: mapId === 'urban_crossroads' || mapId === 'rail_yard' ? 'wall' : 'sandbag',
-      x: mx - dx * 1.3,
-      y: my - dy * 1.3,
-      x2: mx + dx * 1.3,
-      y2: my + dy * 1.3,
-      radius: 11,
-      hp: 260,
-      maxHp: 260,
-      protection: 0.64,
-      directional: true,
-      blocksSight: false,
-      destroyed: false,
-    });
-  }
-
-  // Pre-existing shell craters across the 6.4km No Man's Land
-  const craterCount = mapId === 'eastern_trenches' ? 76 : mapId === 'rail_yard' ? 28 : 44;
-  for (let i = 0; i < craterCount; i++) {
-    const cx = 720 * S + rand() * (1760 * S);
-    const cy = 720 * S + rand() * (1760 * S);
-    if (Math.hypot(cx - playerHq.x, cy - playerHq.y) < 420) continue;
-    if (Math.hypot(cx - enemyHq.x, cy - enemyHq.y) < 420) continue;
-    if (isPointInDeepWater(cx, cy, waterZones, [], true, riverIslands)) continue;
-    addCover({
-      kind: 'crater',
-      x: cx,
-      y: cy,
-      radius: 22 + rand() * 18,
-      hp: 9999,
-      maxHp: 9999,
-      protection: 0.52,
-      directional: false,
-      blocksSight: false,
-    });
-  }
-
-  // Trees & timberlines across 6.4km theater (camouflage for Snipers & Observers; flattened by heavy blasts!)
-  const treeCount =
-    mapId === 'eastern_trenches'
-      ? 230
-      : mapId === 'river_crossing'
-        ? 190
-        : mapId === 'urban_crossroads'
-          ? 96
-          : mapId === 'rail_yard'
-            ? 64
-            : 78;
-  for (let i = 0; i < treeCount; i++) {
-    const tx = 240 * S + rand() * (2720 * S);
-    const ty = 240 * S + rand() * (2720 * S);
-    if (Math.hypot(tx - playerHq.x, ty - playerHq.y) < 340) continue;
-    if (Math.hypot(tx - enemyHq.x, ty - enemyHq.y) < 340) continue;
-    if (Math.abs(tx + ty - WORLD_W) < 96) continue;
-    if (isPointOnRoad(tx, ty, roads)) continue;
-    if (isPointInDeepWater(tx, ty, waterZones, [], true, riverIslands)) continue;
-    if (
-      covers.some(
-        (c) =>
-          (c.kind === 'building' || c.kind === 'railcar' || c.kind === 'dugout' || c.kind === 'pillbox') &&
-          Math.hypot(tx - c.x, ty - c.y) < 92
-      )
-    ) {
-      continue;
-    }
-    addCover({
-      kind: 'tree',
-      x: tx,
-      y: ty,
-      radius: 14,
-      hp: 95,
-      maxHp: 95,
-      protection: 0.44,
-      directional: true,
-      blocksSight: false,
-    });
-  }
-
-  // Destroyed armored wrecks along the main highway
-  if (mapId !== 'river_crossing') {
-    const wrecks: Array<[number, number]> = [
-      [1610 * S, 1570 * S],
-      [1340 * S, 1860 * S],
-      [1880 * S, 1320 * S],
-      [1120 * S, 1140 * S],
-      [2080 * S, 2060 * S],
-    ];
-    for (const [wx, wy] of wrecks) {
-      addCover({
-        kind: 'wreck',
-        x: wx,
-        y: wy,
-        radius: 22,
-        hp: 900,
-        maxHp: 900,
-        protection: 0.62,
-        directional: true,
-        blocksSight: false,
-      });
-    }
-  }
+  // Pure combat sandbox uses zero capture sectors
+  const sectors: Sector[] = [];
 
   return {
     theme,
     width: WORLD_W,
     height: WORLD_H,
-    playerHq,
-    enemyHq,
+    spawnLayout: spawn.spawnLayout,
+    playerHq: spawn.playerHq,
+    enemyHq: spawn.enemyHq,
+    playerDeployZone: spawn.playerDeployZone,
+    enemyDeployZone: spawn.enemyDeployZone,
     sectors,
     covers,
     roads,
@@ -1406,5 +1780,10 @@ export function generateMap(mapId: MapId): MapData {
     hills,
     marshes,
     riverIslands,
+    agriculturalFields,
+    urbanPlazas,
+    shellScarZones,
+    opforFrontlineLanes: spawn.opforFrontlineLanes,
+    opforReserveHubs: spawn.opforReserveHubs,
   };
 }

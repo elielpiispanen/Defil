@@ -1,11 +1,31 @@
 export type FactionId = 'west' | 'east' | 'rebels';
 
-export type MapId =
-  | 'eastern_trenches'
-  | 'urban_crossroads'
-  | 'desert_ridge'
-  | 'river_crossing'
-  | 'rail_yard';
+export type MapId = 'donbas_salient';
+
+export type SpawnLayoutId =
+  | 'west_east'
+  | 'east_west'
+  | 'south_north'
+  | 'north_south'
+  | 'sw_ne'
+  | 'custom';
+
+export type DeploymentZoneKind =
+  | 'edge_west'
+  | 'edge_east'
+  | 'edge_north'
+  | 'edge_south'
+  | 'corner_sw'
+  | 'corner_ne'
+  | 'hq_radius';
+
+export interface DeploymentZone {
+  kind: DeploymentZoneKind;
+  /** Depth from map edge (for edge_*), diagonal threshold (for corner_*), or radius around HQ (for hq_radius) */
+  depth: number;
+  /** Anchor center used for hq_radius zones */
+  center?: Vec2;
+}
 
 export type LightingMode = 'day' | 'night';
 
@@ -110,27 +130,98 @@ export type BuildingCategory =
   | 'village'
   | 'overwatch'
   | 'industrial'
-  | 'ruins';
+  | 'ruins'
+  | 'military'
+  | 'religious'
+  | 'transport'
+  | 'commercial'
+  | 'recreation'
+  | 'agricultural'
+  | 'heavy_industrial';
 
 export type BuildingStyle =
   | 'l_apartment'
   | 'courtyard'
   | 'corner_shop'
   | 'office_block'
+  | 'office_glass'
+  | 'slab_block'
+  | 'point_block'
+  | 'tenement'
   | 'town_hall'
   | 'clinic'
   | 'school'
   | 'gas_station'
   | 'church'
+  | 'mosque'
+  | 'mosque_shrine'
+  | 'police_station'
+  | 'bazaar'
+  | 'market_row'
+  | 'hospital'
+  | 'prison'
+  | 'fire_station'
   | 'village_house'
+  | 'house_stone'
   | 'barn'
+  | 'barn_red'
+  | 'villa'
+  | 'granary'
+  | 'windmill'
   | 'watchtower'
   | 'silo'
+  | 'comms_station'
   | 'factory'
   | 'hangar'
+  | 'warehouse'
+  | 'power_substation'
+  | 'fuel_depot'
   | 'train_station'
   | 'ruin_shell'
-  | 'ruin_corner';
+  | 'ruin_corner'
+  // Military
+  | 'barracks'
+  | 'command_post'
+  | 'armory'
+  | 'ammo_dump'
+  | 'checkpoint'
+  | 'motor_pool'
+  | 'field_hospital'
+  // Religious
+  | 'chapel'
+  | 'minaret'
+  | 'mausoleum'
+  | 'monastery'
+  // Transport
+  | 'bus_depot'
+  | 'parking_garage'
+  | 'metro_entrance'
+  | 'lighthouse'
+  | 'control_tower'
+  // Commercial
+  | 'hotel'
+  | 'bank'
+  | 'supermarket'
+  | 'cafe'
+  | 'auto_garage'
+  // Recreation
+  | 'stadium'
+  | 'gymnasium'
+  | 'library'
+  | 'bathhouse'
+  // Agricultural
+  | 'greenhouse'
+  | 'stable'
+  | 'tractor_shed'
+  | 'water_tower'
+  | 'haystack'
+  // Heavy Industrial
+  | 'refinery_tower'
+  | 'brick_kiln'
+  | 'sawmill'
+  | 'scrapyard'
+  | 'container_stack'
+  | 'mine_headframe';
 
 export type BuildingDamageStage = 'intact' | 'breached' | 'gutted' | 'destroyed';
 
@@ -182,6 +273,8 @@ export type MapEditorBrush =
   | 'tree'
   | 'at_mine'
   | 'ap_mine'
+  | 'player_hq'
+  | 'enemy_hq'
   | 'erase';
 
 export type PolylineFortKind = 'trench' | 'sandbag' | 'barbed_wire' | 'dragons_teeth' | 'drone_net';
@@ -223,12 +316,21 @@ export interface CustomMineSeed {
 
 export interface SandboxSetup {
   mapId: MapId;
+  spawnLayout?: SpawnLayoutId;
+  customPlayerHq?: Vec2;
+  customEnemyHq?: Vec2;
   lighting: LightingMode;
   weather: WeatherMode;
   enemyDoctrine: EnemyDoctrine;
   enemyPosture: EnemyPosture;
   /** Fraction of OPFOR held in mobile operational reserve (0..0.6, default 0.35) */
   enemyReserveRatio: number;
+  /** Force Composer: how many strongpoint tiers OPFOR garrisons (1 forward only .. 3 full depth, default 2) */
+  enemyDefenseDepth?: 1 | 2 | 3;
+  /** Force Composer: counterattack willingness modifier (0..1, 0.5 = doctrine default) */
+  enemyCaAggression?: number;
+  /** Force Composer: pre-battle garrison fraction override (-1 = doctrine-driven, 0..0.9) */
+  enemyGarrisonRatio?: number;
   playerFaction: FactionId;
   enemyFaction: FactionId;
   playerArmy: Record<SandboxUnitEntryId, number>;
@@ -262,14 +364,20 @@ export interface Mine {
   triggered: boolean;
 }
 
+export interface WaterFord {
+  x: number;
+  y: number;
+  radius: number;
+}
+
 export interface WaterZone {
   id: string;
-  /** River runs along diagonal line `wy - wx` in [minDiag, maxDiag] */
-  minDiag: number;
-  maxDiag: number;
-  /** Shallow ford band along `wx + wy` where infantry can wade slowly */
-  fordCenterSum: number;
-  fordHalfWidth: number;
+  /** Ordered polyline center points of the river channel */
+  points: Vec2[];
+  /** Half-width of the deep water channel */
+  halfWidth: number;
+  /** Shallow crossing areas where infantry can wade slowly */
+  fords: WaterFord[];
 }
 
 export interface BridgeSpan {
@@ -277,12 +385,38 @@ export interface BridgeSpan {
   name: string;
   x: number;
   y: number;
-  /** Diagonal orientation vector along road crossing */
+  /** Heading angle in radians along road/rail crossing (0 = horizontal East-West) */
+  angle: number;
   halfLength: number;
   halfWidth: number;
   hp: number;
   maxHp: number;
   destroyed: boolean;
+}
+
+export interface AgriculturalField {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  angle: number;
+  tone: 'chernozem' | 'stubble' | 'winter_wheat' | 'fallow';
+}
+
+export interface UrbanPlaza {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  tone: 'concrete' | 'asphalt' | 'industrial';
+}
+
+export interface ShellScarZone {
+  x: number;
+  y: number;
+  rx: number;
+  ry: number;
+  intensity: number;
 }
 
 export interface RailTrack {
@@ -705,7 +839,7 @@ export interface BattleTimelineSample {
 export interface BattleEvent {
   id: string;
   timeSec: number;
-  category: 'kill' | 'mine' | 'aps' | 'rout' | 'bridge' | 'repair' | 'sector' | 'drone';
+  category: 'kill' | 'mine' | 'aps' | 'rout' | 'bridge' | 'repair' | 'sector' | 'drone' | 'position';
   text: string;
   team?: Team;
 }
@@ -855,6 +989,7 @@ export interface HudSnapshot {
   gameSpeed: 1 | 2;
   shakeEnabled: boolean;
   showLosOverlay: boolean;
+  showDefenseDebug: boolean;
   selectedCount: number;
   selectedUnits: HudSelectedUnit[];
   selectedMobilityLabel: string | null;
@@ -969,5 +1104,29 @@ export interface HudSnapshot {
     rx: number;
     ry: number;
   }>;
+  minimapWater?: Array<{
+    points: Vec2[];
+    halfWidth: number;
+    fords: WaterFord[];
+  }>;
+  minimapRoads?: Array<{
+    points: Vec2[];
+    width: number;
+  }>;
+  minimapRails?: Array<{
+    points: Vec2[];
+  }>;
+  minimapBuildings?: Array<{
+    x: number;
+    y: number;
+    w: number;
+    h: number;
+    destroyed: boolean;
+  }>;
+  playerDeployZone?: DeploymentZone;
+  enemyDeployZone?: DeploymentZone;
+  spawnLayout?: SpawnLayoutId;
+  playerHq?: Vec2;
+  enemyHq?: Vec2;
   hasRiver: boolean;
 }

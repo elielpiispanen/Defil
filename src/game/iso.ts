@@ -1,14 +1,19 @@
 import type { Vec2 } from './types';
 
-// Classic 2:1 isometric projection constants
+// Screen-aligned square ground projection with gentle 2.5D vertical camera tilt.
+// Buildings retain their native 2:1 isometric basis (ISO_BUILD_X / ISO_BUILD_Y)
+// anchored at each building's world coordinate so all 75 architectural styles keep
+// crisp 3/4 isometric volume while the world edges stay straight N/S/E/W.
 export const ISO_TILE_W = 64;
 export const ISO_TILE_H = 32;
-export const ISO_SCALE_X = 0.86;
-export const ISO_SCALE_Y = 0.43;
+export const ISO_SCALE_X = 1.0;
+export const ISO_SCALE_Y = 0.8;
+export const ISO_BUILD_X = 0.86;
+export const ISO_BUILD_Y = 0.43;
 
 export interface CameraState {
-  x: number; // World-space iso-projected center X
-  y: number; // World-space iso-projected center Y
+  x: number; // World-space projected center X
+  y: number; // World-space projected center Y
   zoom: number;
   shakeX: number;
   shakeY: number;
@@ -16,25 +21,23 @@ export interface CameraState {
 }
 
 /**
- * Project 2D world coordinates (x, y) into isometric plane coordinates (ix, iy).
- * World (0,0) is top corner; +X goes south-east, +Y goes south-west.
+ * Project 2D world coordinates (x, y) into screen-aligned ground plane coordinates (ix, iy).
+ * World (0,0) is top-left (NW); +X goes East, +Y goes South.
  */
 export function worldToIso(wx: number, wy: number): Vec2 {
   return {
-    x: (wx - wy) * ISO_SCALE_X,
-    y: (wx + wy) * ISO_SCALE_Y,
+    x: wx * ISO_SCALE_X,
+    y: wy * ISO_SCALE_Y,
   };
 }
 
 /**
- * Invert isometric plane coordinates (ix, iy) back to 2D world coordinates (wx, wy).
+ * Invert ground plane coordinates (ix, iy) back to 2D world coordinates (wx, wy).
  */
 export function isoToWorld(ix: number, iy: number): Vec2 {
-  const a = ix / ISO_SCALE_X; // wx - wy
-  const b = iy / ISO_SCALE_Y; // wx + wy
   return {
-    x: (a + b) * 0.5,
-    y: (b - a) * 0.5,
+    x: ix / ISO_SCALE_X,
+    y: iy / ISO_SCALE_Y,
   };
 }
 
@@ -53,6 +56,28 @@ export function worldToScreen(
   return {
     x: (iso.x - camera.x) * camera.zoom + viewportW * 0.5 + camera.shakeX,
     y: (iso.y - camera.y - wz) * camera.zoom + viewportH * 0.5 + camera.shakeY,
+  };
+}
+
+/**
+ * Project a building's local 2:1 isometric offset (dx, dy, wz) around a world anchor (originX, originY).
+ * Preserves authentic 3/4 isometric architectural geometry on the screen-aligned square battlefield.
+ */
+export function buildingOffsetToScreen(
+  originX: number,
+  originY: number,
+  dx: number,
+  dy: number,
+  wz: number,
+  camera: CameraState,
+  viewportW: number,
+  viewportH: number
+): Vec2 {
+  const anchor = worldToScreen(originX, originY, 0, camera, viewportW, viewportH);
+  const z = camera.zoom;
+  return {
+    x: anchor.x + (dx - dy) * ISO_BUILD_X * z,
+    y: anchor.y + ((dx + dy) * ISO_BUILD_Y - wz) * z,
   };
 }
 

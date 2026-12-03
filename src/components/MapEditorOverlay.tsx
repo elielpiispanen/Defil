@@ -1,5 +1,6 @@
 import React from 'react';
 import {
+  ALL_BUILDING_STYLES,
   BUILDING_CATEGORIES,
   BUILDING_SPECS,
   getBuildingsByCategory,
@@ -39,6 +40,8 @@ const BRUSHES: Array<{
   { id: 'tree', label: 'Trees', hotkey: '8' },
   { id: 'at_mine', label: 'AT Mine', hotkey: '9', icon: 'at_mine' },
   { id: 'ap_mine', label: 'AP Mine', hotkey: '0', icon: 'ap_mine' },
+  { id: 'player_hq', label: 'Player HQ', hotkey: 'P' },
+  { id: 'enemy_hq', label: 'OPFOR HQ', hotkey: 'O' },
   { id: 'erase', label: 'Erase', hotkey: 'X' },
 ];
 
@@ -69,15 +72,20 @@ export function MapEditorOverlay({
   const activeCategory: BuildingCategory = activeSpec.category;
   const categoryStyles = getBuildingsByCategory(activeCategory);
 
-  const hintText = isPolyline
-    ? polylineVertexCount > 0
-      ? `Drawing ${activeBrush.replace('_', ' ')} (${polylineVertexCount} pts) · Click next corner · Double-click / Enter to build · Backspace undo · RMB cancel`
-      : `Click-drag a line OR click multi-point corners to draw ${activeBrush.replace('_', ' ')} · Endpoints auto-snap · ${customCount} features`
-    : activeBrush === 'building'
-      ? `LMB to place ${activeSpec.label} · Q/E cycle 18 building styles · ${activeSpec.tacticalNote}`
-      : isRotatable
-        ? `LMB to place ${activeBrush.replace('_', ' ')} · Press R or Shift+Wheel to rotate · WASD / MMB pan · ${customCount} features`
-        : `LMB click/drag to place ${activeBrush.replace('_', ' ')} · WASD / MMB pan · Scroll zoom · ${customCount} features on map`;
+  const hintText =
+    activeBrush === 'player_hq'
+      ? 'LMB on dry land to relocate Player HQ & starting staging zone · Min 1.4km from OPFOR HQ · WASD / MMB pan'
+      : activeBrush === 'enemy_hq'
+        ? 'LMB on dry land to relocate OPFOR HQ & defense plan anchor · Min 1.4km from Player HQ · WASD / MMB pan'
+        : isPolyline
+          ? polylineVertexCount > 0
+            ? `Drawing ${activeBrush.replace('_', ' ')} (${polylineVertexCount} pts) · Click next corner · Double-click / Enter to build · Backspace undo · RMB cancel`
+            : `Click-drag a line OR click multi-point corners to draw ${activeBrush.replace('_', ' ')} · Endpoints auto-snap · ${customCount} features`
+          : activeBrush === 'building'
+            ? `LMB to place ${activeSpec.label} · Q/E cycle ${ALL_BUILDING_STYLES.length} building styles · ${activeSpec.tacticalNote}`
+            : isRotatable
+              ? `LMB to place ${activeBrush.replace('_', ' ')} · Press R or Shift+Wheel to rotate · WASD / MMB pan · ${customCount} features`
+              : `LMB click/drag to place ${activeBrush.replace('_', ' ')} · WASD / MMB pan · Scroll zoom · ${customCount} features on map`;
 
   return (
     <div className="pointer-events-none fixed inset-0 z-20 flex flex-col justify-between p-3 select-none">
@@ -121,7 +129,7 @@ export function MapEditorOverlay({
         </div>
       </div>
 
-      {/* Bottom Brush Dock + Categorized 18-Building Picker */}
+      {/* Bottom Brush Dock + Categorized Building Picker */}
       <div className="flex flex-col items-center gap-1.5">
         {activeBrush === 'building' && (
           <div
@@ -129,8 +137,8 @@ export function MapEditorOverlay({
             className="pointer-events-auto border border-[#3a4239] bg-[#101412]/95 px-2.5 py-2 shadow-2xl max-w-[96vw]"
           >
             {/* Category Tabs + Active Tactical Readout */}
-            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#293029] pb-1.5 mb-1.5">
-              <div className="flex items-center gap-1">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#293029] pb-1.5 mb-1.5">
+              <div className="flex flex-wrap items-center gap-1">
                 {BUILDING_CATEGORIES.map((cat) => {
                   const isCatActive = cat.id === activeCategory;
                   return (

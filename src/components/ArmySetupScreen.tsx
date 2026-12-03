@@ -12,7 +12,14 @@ import {
   SUPPORT_OPTIONS,
   WEATHER_OPTIONS,
 } from '../game/factions';
-import { MAP_THEMES } from '../game/maps';
+import {
+  getDeploymentZonePolygon,
+  MAP_THEMES,
+  resolveSpawnLayout,
+  SPAWN_LAYOUT_OPTIONS,
+  WORLD_H,
+  WORLD_W,
+} from '../game/maps';
 import {
   deleteCustomPreset,
   exportSetupToJson,
@@ -28,6 +35,7 @@ import type {
   SandboxSetup,
   SandboxUnitEntryId,
   SavedSandboxPreset,
+  SpawnLayoutId,
   SupportPowerId,
 } from '../game/types';
 import { TacticalIcon } from './TacticalIcons';
@@ -42,21 +50,84 @@ interface ArmySetupScreenProps {
 }
 
 const FACTION_LIST: FactionId[] = ['west', 'east', 'rebels'];
-const MAP_LIST: MapId[] = [
-  'eastern_trenches',
-  'urban_crossroads',
-  'desert_ridge',
-  'river_crossing',
-  'rail_yard',
-];
-
 const SHORT_MAP_NAMES: Record<MapId, string> = {
-  eastern_trenches: 'Eastern',
-  urban_crossroads: 'Urban',
-  desert_ridge: 'Desert',
-  river_crossing: 'River',
-  rail_yard: 'Rail Yard',
+  donbas_salient: 'Donbas Salient',
 };
+
+function SpawnMiniPreview({
+  spawnLayout,
+  customPlayerHq,
+  customEnemyHq,
+}: {
+  spawnLayout: SpawnLayoutId;
+  customPlayerHq?: { x: number; y: number };
+  customEnemyHq?: { x: number; y: number };
+}) {
+  const resolved = resolveSpawnLayout(spawnLayout, customPlayerHq, customEnemyHq);
+  const w = 52;
+  const h = 44;
+  const pad = 3;
+  const iw = w - pad * 2;
+  const ih = h - pad * 2;
+  const pt = (x: number, y: number) => ({
+    x: pad + (x / WORLD_W) * iw,
+    y: pad + (y / WORLD_H) * ih,
+  });
+  const polyStr = (zone: typeof resolved.playerDeployZone) =>
+    getDeploymentZonePolygon(zone)
+      .map((p) => {
+        const m = pt(p.x, p.y);
+        return `${m.x.toFixed(1)},${m.y.toFixed(1)}`;
+      })
+      .join(' ');
+  const pHq = pt(resolved.playerHq.x, resolved.playerHq.y);
+  const eHq = pt(resolved.enemyHq.x, resolved.enemyHq.y);
+  const rPts = [
+    pt(3680, 0),
+    pt(3710, 1480),
+    pt(3580, 3220),
+    pt(3740, 4880),
+    pt(3660, 6400),
+  ]
+    .map((m) => `${m.x.toFixed(1)},${m.y.toFixed(1)}`)
+    .join(' ');
+
+  return (
+    <svg
+      width={w}
+      height={h}
+      viewBox={`0 0 ${w} ${h}`}
+      aria-label="Starting areas preview"
+      className="shrink-0 border border-[#849180]/30 bg-[#141916]"
+    >
+      <rect x={pad} y={pad} width={iw} height={ih} fill="#232a24" />
+      <polyline points={rPts} fill="none" stroke="rgba(64,132,168,0.75)" strokeWidth="2.4" />
+      <polygon
+        points={polyStr(resolved.playerDeployZone)}
+        fill="rgba(74,222,128,0.22)"
+        stroke="#4ade80"
+        strokeWidth="0.9"
+      />
+      <polygon
+        points={polyStr(resolved.enemyDeployZone)}
+        fill="rgba(248,113,113,0.2)"
+        stroke="#f87171"
+        strokeWidth="0.9"
+      />
+      <line
+        x1={pHq.x}
+        y1={pHq.y}
+        x2={eHq.x}
+        y2={eHq.y}
+        stroke="rgba(240,199,110,0.45)"
+        strokeWidth="0.9"
+        strokeDasharray="2 1.5"
+      />
+      <circle cx={pHq.x} cy={pHq.y} r="2.6" fill="#4ade80" stroke="#0d1210" strokeWidth="0.7" />
+      <circle cx={eHq.x} cy={eHq.y} r="2.6" fill="#f87171" stroke="#0d1210" strokeWidth="0.7" />
+    </svg>
+  );
+}
 
 export function ArmySetupScreen({
   setup,
@@ -201,9 +272,11 @@ export function ArmySetupScreen({
   );
 
   const canDeploy = playerSummary.unitCount > 0 && enemySummary.unitCount > 0;
+  const activeSpawnLayout: SpawnLayoutId = setup.spawnLayout ?? 'west_east';
   const hasCustomTerrain =
     (setup.customCovers && setup.customCovers.length > 0) ||
-    (setup.customMines && setup.customMines.length > 0);
+    (setup.customMines && setup.customMines.length > 0) ||
+    (activeSpawnLayout === 'custom' && !!setup.customPlayerHq && !!setup.customEnemyHq);
 
   return (
     <div
@@ -248,38 +321,55 @@ export function ArmySetupScreen({
 
       {/* Theater, Weather, Doctrine & Factions Bar */}
       <div className="mt-2 grid grid-cols-1 xl:grid-cols-12 gap-2 shrink-0">
-        {/* Map, Lighting, Weather */}
-        <div className="tac-panel xl:col-span-6 px-3 py-2 flex flex-wrap items-center justify-between gap-2">
-          <div>
-            <div className="text-[10px] uppercase tracking-[0.14em] text-[#969c92] mb-1">
-              Combat Theater
-            </div>
-            <div className="flex flex-wrap items-center gap-1" role="radiogroup" aria-label="Select Theater">
-              {MAP_LIST.map((mid) => {
-                const active = setup.mapId === mid;
-                return (
-                  <button
-                    key={mid}
-                    type="button"
-                    role="radio"
-                    aria-checked={active}
-                    onClick={() =>
-                      onChangeSetup({
-                        ...setup,
-                        mapId: mid,
-                        customCovers: undefined,
-                        customMines: undefined,
-                        customMarshes: undefined,
-                      })
-                    }
-                    className={`px-2 py-1 text-xs font-semibold cursor-pointer whitespace-nowrap ${
-                      active ? 'tac-slot-active text-[#f7f4ea]' : 'tac-slot text-[#b0b4aa]'
-                    }`}
-                  >
-                    {SHORT_MAP_NAMES[mid]}
-                  </button>
-                );
-              })}
+        {/* Theater, Starting Areas, Lighting & Weather */}
+        <div className="tac-panel xl:col-span-6 px-3 py-2 flex flex-wrap items-center justify-between gap-2.5">
+          <div className="flex items-center gap-2.5">
+            <SpawnMiniPreview
+              spawnLayout={activeSpawnLayout}
+              customPlayerHq={setup.customPlayerHq}
+              customEnemyHq={setup.customEnemyHq}
+            />
+            <div>
+              <div className="flex items-baseline gap-2 mb-1">
+                <span className="text-[10px] uppercase tracking-[0.14em] text-[#e8a84c] font-semibold whitespace-nowrap">
+                  {MAP_THEMES[setup.mapId]?.name ?? 'Donbas Salient'}
+                </span>
+                <span className="text-[10px] uppercase tracking-[0.12em] text-[#969c92] whitespace-nowrap">
+                  · Starting Areas
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center gap-1" role="radiogroup" aria-label="Select Starting Areas">
+                {SPAWN_LAYOUT_OPTIONS.map((opt) => {
+                  const active = activeSpawnLayout === opt.id;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      role="radio"
+                      aria-checked={active}
+                      title={`${opt.label} — ${opt.description}`}
+                      onClick={() =>
+                        onChangeSetup({
+                          ...setup,
+                          spawnLayout: opt.id,
+                          customPlayerHq: undefined,
+                          customEnemyHq: undefined,
+                        })
+                      }
+                      className={`px-2 py-1 text-[11px] font-semibold cursor-pointer whitespace-nowrap ${
+                        active ? 'tac-slot-active text-[#f7f4ea]' : 'tac-slot text-[#b0b4aa]'
+                      }`}
+                    >
+                      {opt.shortLabel}
+                    </button>
+                  );
+                })}
+                {activeSpawnLayout === 'custom' && (
+                  <span className="px-2 py-1 text-[11px] font-semibold tac-slot-active text-[#86efac] whitespace-nowrap">
+                    Custom HQ
+                  </span>
+                )}
+              </div>
             </div>
           </div>
 
@@ -487,6 +577,97 @@ export function ArmySetupScreen({
                   className="w-full accent-[#e8a84c] cursor-pointer h-2 bg-[#232924]"
                 />
               </div>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-3 mt-3">
+            <div className="min-w-[200px]">
+              <div className="flex items-center justify-between gap-2 text-[10px] uppercase tracking-[0.12em] text-[#f0c76e] mb-1">
+                <label htmlFor="enemy-defense-depth-slider">OPFOR Defense Depth</label>
+                <span
+                  data-testid="enemy-defense-depth-readout"
+                  className="font-mono-num text-[11px] font-semibold text-[#e7e5dd] normal-case tracking-normal"
+                >
+                  {setup.enemyDefenseDepth ?? 2} tier{(setup.enemyDefenseDepth ?? 2) > 1 ? 's' : ''}
+                </span>
+              </div>
+              <input
+                id="enemy-defense-depth-slider"
+                data-testid="enemy-defense-depth-slider"
+                type="range"
+                min={1}
+                max={3}
+                step={1}
+                value={setup.enemyDefenseDepth ?? 2}
+                onChange={(e) =>
+                  onChangeSetup({
+                    ...setup,
+                    enemyDefenseDepth: Number(e.target.value) as 1 | 2 | 3,
+                  })
+                }
+                className="w-full accent-[#e8a84c] cursor-pointer h-2 bg-[#232924]"
+              />
+            </div>
+            <div className="min-w-[200px]">
+              <div className="flex items-center justify-between gap-2 text-[10px] uppercase tracking-[0.12em] text-[#f0c76e] mb-1">
+                <label htmlFor="enemy-ca-aggression-slider">OPFOR CA Aggression</label>
+                <span
+                  data-testid="enemy-ca-aggression-readout"
+                  className="font-mono-num text-[11px] font-semibold text-[#e7e5dd] normal-case tracking-normal"
+                >
+                  {Math.round((setup.enemyCaAggression ?? 0.5) * 100)}%
+                </span>
+              </div>
+              <input
+                id="enemy-ca-aggression-slider"
+                data-testid="enemy-ca-aggression-slider"
+                type="range"
+                min={0}
+                max={100}
+                step={10}
+                value={Math.round((setup.enemyCaAggression ?? 0.5) * 100)}
+                onChange={(e) =>
+                  onChangeSetup({
+                    ...setup,
+                    enemyCaAggression: Number(e.target.value) / 100,
+                  })
+                }
+                className="w-full accent-[#e8a84c] cursor-pointer h-2 bg-[#232924]"
+              />
+            </div>
+            <div className="min-w-[200px]">
+              <div className="flex items-center justify-between gap-2 text-[10px] uppercase tracking-[0.12em] text-[#f0c76e] mb-1">
+                <label htmlFor="enemy-garrison-ratio-slider">OPFOR Garrison Ratio</label>
+                <span
+                  data-testid="enemy-garrison-ratio-readout"
+                  className="font-mono-num text-[11px] font-semibold text-[#e7e5dd] normal-case tracking-normal"
+                >
+                  {(setup.enemyGarrisonRatio ?? -1) < 0
+                    ? 'Doctrine'
+                    : `${Math.round((setup.enemyGarrisonRatio ?? 0) * 100)}%`}
+                </span>
+              </div>
+              <input
+                id="enemy-garrison-ratio-slider"
+                data-testid="enemy-garrison-ratio-slider"
+                type="range"
+                min={-5}
+                max={90}
+                step={5}
+                value={
+                  (setup.enemyGarrisonRatio ?? -1) < 0
+                    ? -5
+                    : Math.round((setup.enemyGarrisonRatio ?? 0) * 100)
+                }
+                onChange={(e) => {
+                  const val = Number(e.target.value);
+                  onChangeSetup({
+                    ...setup,
+                    enemyGarrisonRatio: val < 0 ? -1 : val / 100,
+                  });
+                }}
+                className="w-full accent-[#e8a84c] cursor-pointer h-2 bg-[#232924]"
+              />
             </div>
           </div>
         </div>

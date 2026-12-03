@@ -36,6 +36,7 @@ interface TacticalHudProps {
   onSelectAll: () => void;
   onSetTimeScale: (scale: TimeScale) => void;
   onToggleLosOverlay: () => void;
+  onToggleDefenseDebug: () => void;
   onRecallControlGroup: (group: number) => void;
   onToggleShake: () => void;
   onToggleMute: () => void;
@@ -103,6 +104,7 @@ export function TacticalHud({
   onSelectAll,
   onSetTimeScale,
   onToggleLosOverlay,
+  onToggleDefenseDebug,
   onRecallControlGroup,
   onToggleShake,
   onToggleMute,
@@ -456,6 +458,25 @@ export function TacticalHud({
           >
             <TacticalIcon name="los" className="w-3.5 h-3.5" />
             <span>LoS [V]</span>
+          </button>
+
+          {/* [P] OPFOR Defense Plan Overlay Toggle */}
+          <button
+            type="button"
+            tabIndex={-1}
+            data-testid="defense-plan-toggle-btn"
+            title="Toggle OPFOR Defense Plan Overlay (Strongpoints, Avenues & Counterattacks) [P]"
+            onClick={(e) => {
+              e.currentTarget.blur();
+              onToggleDefenseDebug();
+            }}
+            className={`h-9 px-2.5 text-[11px] font-semibold cursor-pointer whitespace-nowrap flex items-center gap-1 ${
+              hud.showDefenseDebug
+                ? 'tac-slot-active text-[#f0c76e]'
+                : 'tac-slot text-[#c5c9bf]'
+            }`}
+          >
+            <span>Plan [P]</span>
           </button>
 
           {!isDeploying && (

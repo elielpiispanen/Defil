@@ -1,6 +1,6 @@
 import React, { useRef } from 'react';
-import { type CameraState, isoToWorld, worldToIso } from '../game/iso';
-import { DEPLOY_DIAG_THRESHOLD, WORLD_H, WORLD_W } from '../game/maps';
+import { type CameraState, clamp, ISO_SCALE_Y, isoToWorld } from '../game/iso';
+import { getDeploymentZonePolygon, WORLD_H, WORLD_W } from '../game/maps';
 import type { HudSnapshot } from '../game/types';
 
 interface TacticalMinimapProps {
@@ -9,18 +9,17 @@ interface TacticalMinimapProps {
   viewportRef: React.RefObject<{ w: number; h: number }>;
 }
 
-const MINI_W = 168;
-const MINI_H = 106;
-const MAX_ISO_X = worldToIso(WORLD_W, 0).x;
-const MAX_ISO_Y = worldToIso(WORLD_W, WORLD_H).y;
+const MINI_W = 156;
+const MINI_H = 128;
+const PAD = 6;
+const INNER_W = MINI_W - PAD * 2;
+const INNER_H = MINI_H - PAD * 2;
+const MAX_ISO_Y = WORLD_H * ISO_SCALE_Y;
 
 function toMini(wx: number, wy: number) {
-  const iso = worldToIso(wx, wy);
-  const nx = (iso.x + MAX_ISO_X) / (MAX_ISO_X * 2);
-  const ny = iso.y / MAX_ISO_Y;
   return {
-    x: 6 + nx * (MINI_W - 12),
-    y: 6 + ny * (MINI_H - 12),
+    x: PAD + (wx / WORLD_W) * INNER_W,
+    y: PAD + (wy / WORLD_H) * INNER_H,
   };
 }
 
@@ -28,40 +27,23 @@ export function TacticalMinimap({ hud, cameraRef, viewportRef }: TacticalMinimap
   const svgRef = useRef<SVGSVGElement | null>(null);
   const draggingRef = useRef(false);
 
-  const t = toMini(0, 0);
-  const r = toMini(WORLD_W, 0);
-  const b = toMini(WORLD_W, WORLD_H);
-  const l = toMini(0, WORLD_H);
-  const diamondPts = `${t.x},${t.y} ${r.x},${r.y} ${b.x},${b.y} ${l.x},${l.y}`;
-
-  // Deployment zone boundary line (wy - wx = DEPLOY_DIAG_THRESHOLD)
-  const dzA = toMini(0, DEPLOY_DIAG_THRESHOLD);
-  const dzB = toMini(WORLD_W - DEPLOY_DIAG_THRESHOLD, WORLD_H);
-
-  // River band polygon (wy - wx in [-200, 200])
-  const rv1 = toMini(200, 0);
-  const rv2 = toMini(WORLD_W, WORLD_H - 200);
-  const rv3 = toMini(WORLD_W - 200, WORLD_H);
-  const rv4 = toMini(0, 200);
-  const riverPts = `${rv1.x},${rv1.y} ${rv2.x},${rv2.y} ${rv3.x},${rv3.y} ${rv4.x},${rv4.y}`;
-
-  // Compute live camera viewport rectangle
+  // Compute live camera viewport rectangle on screen-aligned square battlefield
   const cam = cameraRef.current;
   const vp = viewportRef.current;
-  let rx = 45;
-  let ry = 28;
-  let rw = 64;
-  let rh = 42;
+  let rx = 40;
+  let ry = 32;
+  let rw = 52;
+  let rh = 38;
   if (cam && vp) {
     const halfIsoW = (vp.w * 0.5) / cam.zoom;
     const halfIsoH = (vp.h * 0.5) / cam.zoom;
     const tl = isoToWorld(cam.x - halfIsoW, cam.y - halfIsoH);
     const br = isoToWorld(cam.x + halfIsoW, cam.y + halfIsoH);
-    const pTL = toMini(tl.x, tl.y);
-    const pBR = toMini(br.x, br.y);
+    const pTL = toMini(clamp(tl.x, 0, WORLD_W), clamp(tl.y, 0, WORLD_H));
+    const pBR = toMini(clamp(br.x, 0, WORLD_W), clamp(br.y, 0, WORLD_H));
     rx = Math.min(pTL.x, pBR.x);
     ry = Math.min(pTL.y, pBR.y);
-    rw = Math.max(14, Math.abs(pBR.x - pTL.x));
+    rw = Math.max(12, Math.abs(pBR.x - pTL.x));
     rh = Math.max(10, Math.abs(pBR.y - pTL.y));
   }
 
@@ -70,11 +52,29 @@ export function TacticalMinimap({ hud, cameraRef, viewportRef }: TacticalMinimap
     const c = cameraRef.current;
     if (!svg || !c) return;
     const rect = svg.getBoundingClientRect();
-    const nx = (e.clientX - rect.left - 6) / (MINI_W - 12);
-    const ny = (e.clientY - rect.top - 6) / (MINI_H - 12);
-    c.x = Math.max(-MAX_ISO_X * 0.94, Math.min(MAX_ISO_X * 0.94, nx * (MAX_ISO_X * 2) - MAX_ISO_X));
-    c.y = Math.max(180, Math.min(MAX_ISO_Y - 180, ny * MAX_ISO_Y));
+    const nx = clamp((e.clientX - rect.left - PAD) / INNER_W, 0, 1);
+    const ny = clamp((e.clientY - rect.top - PAD) / INNER_H, 0, 1);
+    c.x = clamp(nx * WORLD_W, 180, WORLD_W - 180);
+    c.y = clamp(ny * MAX_ISO_Y, 180, MAX_ISO_Y - 180);
   };
+
+  const playerZonePts = hud.playerDeployZone
+    ? getDeploymentZonePolygon(hud.playerDeployZone)
+        .map((pt) => {
+          const m = toMini(pt.x, pt.y);
+          return `${m.x.toFixed(1)},${m.y.toFixed(1)}`;
+        })
+        .join(' ')
+    : '';
+
+  const enemyZonePts = hud.enemyDeployZone
+    ? getDeploymentZonePolygon(hud.enemyDeployZone)
+        .map((pt) => {
+          const m = toMini(pt.x, pt.y);
+          return `${m.x.toFixed(1)},${m.y.toFixed(1)}`;
+        })
+        .join(' ')
+    : '';
 
   return (
     <svg
@@ -103,19 +103,22 @@ export function TacticalMinimap({ hud, cameraRef, viewportRef }: TacticalMinimap
       }}
       className="block border border-[#849180]/30 bg-[#121614] cursor-crosshair shrink-0"
     >
-      {/* Battlefield isometric diamond */}
-      <polygon
-        points={diamondPts}
-        fill={hud.lighting === 'night' ? '#171d22' : '#252b26'}
-        stroke="rgba(180,190,174,0.3)"
+      {/* Screen-aligned square battlefield frame */}
+      <rect
+        x={PAD}
+        y={PAD}
+        width={INNER_W}
+        height={INNER_H}
+        fill={hud.lighting === 'night' ? '#171d22' : '#262d27'}
+        stroke="rgba(180,190,174,0.34)"
         strokeWidth="1"
       />
 
       {/* Topographic elevation hills */}
       {(hud.minimapHills ?? []).map((h, i) => {
         const p = toMini(h.x, h.y);
-        const rx = Math.max(4, (h.rx / WORLD_W) * MINI_W * 0.72);
-        const ry = Math.max(2.5, (h.ry / WORLD_H) * MINI_H * 0.56);
+        const rx = Math.max(3.5, (h.rx / WORLD_W) * INNER_W);
+        const ry = Math.max(3, (h.ry / WORLD_H) * INNER_H);
         return (
           <ellipse
             key={`hill-${i}`}
@@ -130,11 +133,11 @@ export function TacticalMinimap({ hud, cameraRef, viewportRef }: TacticalMinimap
         );
       })}
 
-      {/* Concealing forest groves */}
+      {/* Concealing forest groves & agricultural shelterbelts */}
       {(hud.minimapForests ?? []).map((f, i) => {
         const p = toMini(f.x, f.y);
-        const rx = Math.max(3, (f.rx / WORLD_W) * MINI_W * 0.85);
-        const ry = Math.max(2, (f.ry / WORLD_H) * MINI_H * 0.55);
+        const rx = Math.max(2.2, (f.rx / WORLD_W) * INNER_W);
+        const ry = Math.max(2, (f.ry / WORLD_H) * INNER_H);
         return (
           <ellipse
             key={`forest-${i}`}
@@ -142,9 +145,9 @@ export function TacticalMinimap({ hud, cameraRef, viewportRef }: TacticalMinimap
             cy={p.y}
             rx={rx}
             ry={ry}
-            fill="rgba(42, 84, 52, 0.58)"
-            stroke="rgba(82, 128, 86, 0.4)"
-            strokeWidth="0.5"
+            fill="rgba(42, 84, 52, 0.62)"
+            stroke="rgba(82, 128, 86, 0.38)"
+            strokeWidth="0.45"
           />
         );
       })}
@@ -152,8 +155,8 @@ export function TacticalMinimap({ hud, cameraRef, viewportRef }: TacticalMinimap
       {/* Armor-trapping marshland bogs */}
       {(hud.minimapMarshes ?? []).map((m, i) => {
         const p = toMini(m.x, m.y);
-        const rx = Math.max(3, (m.rx / WORLD_W) * MINI_W * 0.82);
-        const ry = Math.max(2, (m.ry / WORLD_H) * MINI_H * 0.52);
+        const rx = Math.max(2.5, (m.rx / WORLD_W) * INNER_W);
+        const ry = Math.max(2.2, (m.ry / WORLD_H) * INNER_H);
         return (
           <ellipse
             key={`marsh-${i}`}
@@ -163,19 +166,90 @@ export function TacticalMinimap({ hud, cameraRef, viewportRef }: TacticalMinimap
             ry={ry}
             fill="rgba(42, 92, 86, 0.56)"
             stroke="rgba(94, 160, 148, 0.45)"
-            strokeWidth="0.5"
+            strokeWidth="0.45"
           />
         );
       })}
 
-      {/* River Crossing diagonal water band, fortified river islands & bridges */}
-      {hud.hasRiver && (
-        <polygon points={riverPts} fill="rgba(45, 98, 128, 0.72)" />
-      )}
+      {/* Highway & street network */}
+      {(hud.minimapRoads ?? []).map((r, i) => {
+        const pts = r.points
+          .map((pt) => {
+            const m = toMini(pt.x, pt.y);
+            return `${m.x.toFixed(1)},${m.y.toFixed(1)}`;
+          })
+          .join(' ');
+        return (
+          <polyline
+            key={`road-${i}`}
+            points={pts}
+            fill="none"
+            stroke="rgba(146, 142, 130, 0.45)"
+            strokeWidth={Math.max(0.9, (r.width / WORLD_W) * INNER_W * 1.4)}
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
+        );
+      })}
+
+      {/* Freight rail corridor */}
+      {(hud.minimapRails ?? []).map((t, i) => {
+        const pts = t.points
+          .map((pt) => {
+            const m = toMini(pt.x, pt.y);
+            return `${m.x.toFixed(1)},${m.y.toFixed(1)}`;
+          })
+          .join(' ');
+        return (
+          <polyline
+            key={`rail-${i}`}
+            points={pts}
+            fill="none"
+            stroke="rgba(196, 186, 162, 0.52)"
+            strokeWidth="1.1"
+            strokeDasharray="2 1.5"
+          />
+        );
+      })}
+
+      {/* Winding Bakhmutka River polyline channel, shallow fords, islands & bridges */}
+      {(hud.minimapWater ?? []).map((w, wi) => {
+        const pts = w.points
+          .map((pt) => {
+            const m = toMini(pt.x, pt.y);
+            return `${m.x.toFixed(1)},${m.y.toFixed(1)}`;
+          })
+          .join(' ');
+        return (
+          <g key={`water-${wi}`}>
+            <polyline
+              points={pts}
+              fill="none"
+              stroke="rgba(44, 102, 134, 0.85)"
+              strokeWidth={Math.max(3, ((w.halfWidth * 2) / WORLD_W) * INNER_W)}
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+            {w.fords.map((ford, fi) => {
+              const fp = toMini(ford.x, ford.y);
+              return (
+                <circle
+                  key={`ford-${wi}-${fi}`}
+                  cx={fp.x}
+                  cy={fp.y}
+                  r="2.4"
+                  fill="rgba(164, 186, 152, 0.8)"
+                />
+              );
+            })}
+          </g>
+        );
+      })}
+
       {(hud.minimapIslands ?? []).map((isl, i) => {
         const p = toMini(isl.x, isl.y);
-        const rx = Math.max(4, (isl.rx / WORLD_W) * MINI_W * 0.82);
-        const ry = Math.max(2.5, (isl.ry / WORLD_H) * MINI_H * 0.54);
+        const rx = Math.max(3, (isl.rx / WORLD_W) * INNER_W);
+        const ry = Math.max(2.5, (isl.ry / WORLD_H) * INNER_H);
         return (
           <ellipse
             key={`island-${i}`}
@@ -189,6 +263,7 @@ export function TacticalMinimap({ hud, cameraRef, viewportRef }: TacticalMinimap
           />
         );
       })}
+
       {hud.minimapBridges.map((br) => {
         const p = toMini(br.x, br.y);
         return (
@@ -198,9 +273,26 @@ export function TacticalMinimap({ hud, cameraRef, viewportRef }: TacticalMinimap
             y={p.y - 2}
             width="7"
             height="4"
-            fill={br.destroyed ? '#7f1d1d' : '#9ca39a'}
+            fill={br.destroyed ? '#7f1d1d' : '#c2c8be'}
             stroke={br.destroyed ? '#ef4444' : '#1c201e'}
             strokeWidth="0.7"
+          />
+        );
+      })}
+
+      {/* Pre-placed & custom urban buildings */}
+      {(hud.minimapBuildings ?? []).map((b, i) => {
+        const p = toMini(b.x, b.y);
+        const bw = Math.max(1.8, (b.w / WORLD_W) * INNER_W * 1.15);
+        const bh = Math.max(1.6, (b.h / WORLD_H) * INNER_H * 1.15);
+        return (
+          <rect
+            key={`bld-${i}`}
+            x={p.x - bw * 0.5}
+            y={p.y - bh * 0.5}
+            width={bw}
+            height={bh}
+            fill="rgba(168, 162, 148, 0.45)"
           />
         );
       })}
@@ -217,21 +309,28 @@ export function TacticalMinimap({ hud, cameraRef, viewportRef }: TacticalMinimap
             x2={p2.x}
             y2={p2.y}
             stroke="#a8a296"
-            strokeWidth="2"
+            strokeWidth="1.8"
             strokeLinecap="round"
           />
         );
       })}
 
-      {/* Pre-battle deployment zone line */}
-      {hud.phase === 'deploying' && (
-        <line
-          x1={dzA.x}
-          y1={dzA.y}
-          x2={dzB.x}
-          y2={dzB.y}
+      {/* Dynamic Pre-Battle & Map Editor Deployment Zones */}
+      {(hud.phase === 'deploying' || hud.phase === 'map_editor') && playerZonePts && (
+        <polygon
+          points={playerZonePts}
+          fill="rgba(92, 214, 154, 0.14)"
           stroke="#5cd69a"
-          strokeWidth="1.2"
+          strokeWidth="1.1"
+          strokeDasharray="3 2"
+        />
+      )}
+      {hud.phase === 'map_editor' && enemyZonePts && (
+        <polygon
+          points={enemyZonePts}
+          fill="rgba(239, 68, 68, 0.12)"
+          stroke="#f87171"
+          strokeWidth="1.1"
           strokeDasharray="3 2"
         />
       )}
@@ -264,8 +363,8 @@ export function TacticalMinimap({ hud, cameraRef, viewportRef }: TacticalMinimap
             y1={p1.y}
             x2={p2.x}
             y2={p2.y}
-            stroke={tr.destroyed ? 'rgba(92, 78, 62, 0.35)' : 'rgba(182, 162, 120, 0.6)'}
-            strokeWidth={tr.destroyed ? '1' : '1.4'}
+            stroke={tr.destroyed ? 'rgba(92, 78, 62, 0.35)' : 'rgba(182, 162, 120, 0.68)'}
+            strokeWidth={tr.destroyed ? '0.9' : '1.3'}
           />
         );
       })}
@@ -312,7 +411,7 @@ export function TacticalMinimap({ hud, cameraRef, viewportRef }: TacticalMinimap
             key={m.id}
             cx={p.x}
             cy={p.y}
-            r="1.4"
+            r="1.3"
             fill={m.team === 'player' ? '#f59e0b' : '#ef4444'}
           />
         );
@@ -346,7 +445,7 @@ export function TacticalMinimap({ hud, cameraRef, viewportRef }: TacticalMinimap
               ? '#bbf7d0'
               : '#5cd69a'
             : '#ef5349';
-        const sz = u.isStructure ? 4.5 : u.isVehicle ? 3 : 2.2;
+        const sz = u.isStructure ? 4.8 : u.isVehicle ? 3 : 2.2;
         return (
           <rect
             key={u.id}
