@@ -117,17 +117,38 @@ export type BuildingStyle =
   | 'courtyard'
   | 'corner_shop'
   | 'office_block'
+  | 'office_glass'
+  | 'slab_block'
+  | 'point_block'
+  | 'tenement'
   | 'town_hall'
   | 'clinic'
   | 'school'
   | 'gas_station'
   | 'church'
+  | 'mosque'
+  | 'mosque_shrine'
+  | 'police_station'
+  | 'bazaar'
+  | 'market_row'
+  | 'hospital'
+  | 'prison'
+  | 'fire_station'
   | 'village_house'
+  | 'house_stone'
   | 'barn'
+  | 'barn_red'
+  | 'villa'
+  | 'granary'
+  | 'windmill'
   | 'watchtower'
   | 'silo'
+  | 'comms_station'
   | 'factory'
   | 'hangar'
+  | 'warehouse'
+  | 'power_substation'
+  | 'fuel_depot'
   | 'train_station'
   | 'ruin_shell'
   | 'ruin_corner';
@@ -229,6 +250,12 @@ export interface SandboxSetup {
   enemyPosture: EnemyPosture;
   /** Fraction of OPFOR held in mobile operational reserve (0..0.6, default 0.35) */
   enemyReserveRatio: number;
+  /** Force Composer: how many strongpoint tiers OPFOR garrisons (1 forward only .. 3 full depth, default 2) */
+  enemyDefenseDepth?: 1 | 2 | 3;
+  /** Force Composer: counterattack willingness modifier (0..1, 0.5 = doctrine default) */
+  enemyCaAggression?: number;
+  /** Force Composer: pre-battle garrison fraction override (-1 = doctrine-driven, 0..0.9) */
+  enemyGarrisonRatio?: number;
   playerFaction: FactionId;
   enemyFaction: FactionId;
   playerArmy: Record<SandboxUnitEntryId, number>;
@@ -705,7 +732,7 @@ export interface BattleTimelineSample {
 export interface BattleEvent {
   id: string;
   timeSec: number;
-  category: 'kill' | 'mine' | 'aps' | 'rout' | 'bridge' | 'repair' | 'sector' | 'drone';
+  category: 'kill' | 'mine' | 'aps' | 'rout' | 'bridge' | 'repair' | 'sector' | 'drone' | 'position';
   text: string;
   team?: Team;
 }

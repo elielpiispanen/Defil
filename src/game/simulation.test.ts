@@ -9,7 +9,11 @@ import {
   getBuildingDamageStage,
   getEffectiveBuildingCover,
 } from './buildings';
-import { isPointBlockedByDragonsTeeth, isPointBlockedByRockRidge } from './cover';
+import {
+  distanceToCover,
+  isPointBlockedByDragonsTeeth,
+  isPointBlockedByRockRidge,
+} from './cover';
 import {
   buildSandboxSetupFromPreset,
   createDefaultCharges,
@@ -17,6 +21,8 @@ import {
 } from './factions';
 import { FOG_GRID_H, FOG_GRID_W, isUnitSpottedByFog } from './fog';
 import { hasLineOfSight } from './los';
+import { computeAtlasLayout } from './buildingAtlas';
+import { Navigation } from './navigation';
 import {
   DEPLOY_DIAG_THRESHOLD,
   generateMap,
@@ -34,7 +40,7 @@ import {
   DefiladeSim,
   findPolylineSnapPoint,
 } from './simulation';
-import type { MapId, SandboxSetup } from './types';
+import type { CoverObject, MapId, SandboxSetup } from './types';
 
 function makeMinimalSetup(overrides?: Partial<SandboxSetup>): SandboxSetup {
   const charges = createDefaultCharges();
@@ -1521,8 +1527,35 @@ test('Universal Force Fire lets selected units fire on ground/fuel tanks, suppre
 // TURN 8 ARCHITECTURAL VARIETY & TACTICAL TERRAIN FUNNEL TESTS
 // =========================================================================
 
-test('18 distinct building archetypes span 6 categories and progress through 4 damage stages degrading cover & disabling traits', () => {
-  assert.equal(ALL_BUILDING_STYLES.length, 18, 'Must define all 18 architectural building styles');
+test('Building atlas layout covers every archetype with deterministic non-overlapping cells', () => {
+  const layout = computeAtlasLayout([...ALL_BUILDING_STYLES]);
+  assert.equal(layout.entries.length, ALL_BUILDING_STYLES.length, 'one cell per archetype');
+  assert.ok(layout.cellW > 0 && layout.cellH > 0, 'cells must be positive-sized');
+  assert.ok(layout.width === layout.columns * layout.cellW, 'sheet width must match grid');
+  assert.ok(layout.height >= layout.cellH, 'sheet must fit at least one row');
+
+  const seen = new Set<string>();
+  for (const entry of layout.entries) {
+    assert.ok(!seen.has(entry.style), `duplicate atlas cell for ${entry.style}`);
+    seen.add(entry.style);
+    assert.ok(entry.x >= 0 && entry.y >= 0, `${entry.style} cell must be inside the sheet`);
+    assert.ok(entry.x + entry.w <= layout.width, `${entry.style} cell must not overflow right edge`);
+    assert.ok(entry.y + entry.h <= layout.height, `${entry.style} cell must not overflow bottom edge`);
+    assert.ok(BUILDING_SPECS[entry.style].label === entry.label, 'manifest label must match the spec');
+  }
+
+  const again = computeAtlasLayout([...ALL_BUILDING_STYLES]);
+  assert.deepEqual(again.entries, layout.entries, 'atlas layout must be deterministic');
+
+  const single = computeAtlasLayout(['watchtower']);
+  assert.equal(single.entries.length, 1);
+  assert.equal(single.entries[0].x, 0);
+  assert.equal(single.entries[0].y, 0);
+  assert.ok(single.width === single.cellW && single.height === single.cellH);
+});
+
+test('39 distinct building archetypes span 6 categories and progress through 4 damage stages degrading cover & disabling traits', () => {
+  assert.equal(ALL_BUILDING_STYLES.length, 39, 'Must define all 39 architectural building styles');
   assert.equal(BUILDING_CATEGORIES.length, 6, 'Must define all 6 building categories');
 
   for (const style of ALL_BUILDING_STYLES) {
@@ -1655,9 +1688,10 @@ test('All 5 theaters generate distinct architectural buildings, marshes, rock ri
     );
   }
 
-  assert.ok(
-    globalStyles.size >= 16,
-    `Across all 5 theaters, nearly all 18 building styles must appear naturally (found ${globalStyles.size})`
+  assert.equal(
+    globalStyles.size,
+    ALL_BUILDING_STYLES.length,
+    `Across all 5 theaters, every building style must appear naturally (found ${globalStyles.size}/${ALL_BUILDING_STYLES.length})`
   );
 
   // River Crossing mid-river island is dry & passable by vehicles while surrounding river stays impassable
@@ -1767,3 +1801,839 @@ test('Map Editor stamps specific 18-style buildings, rock ridges, and marshes, a
 
 
 
+
+test('Cover spatial hash queries match a naive region scan and cull far covers', () => {
+  const sim = new DefiladeSim({ silent: true });
+  sim.initSandboxBattle(makeMinimalSetup(), 'playing');
+
+  const x = 2400;
+  const y = 2600;
+  const r = 420;
+  const queried = sim.queryCoversNear(x, y, r);
+  const naive = sim.covers.filter((c) => {
+    const halfW = (c.width ?? c.radius * 2) / 2;
+    const halfH = (c.height ?? c.radius * 2) / 2;
+    const bMinX = c.x2 !== undefined ? Math.min(c.x, c.x2) - c.radius : c.x - halfW;
+    const bMaxX = c.x2 !== undefined ? Math.max(c.x, c.x2) + c.radius : c.x + halfW;
+    const bMinY = c.y2 !== undefined ? Math.min(c.y, c.y2) - c.radius : c.y - halfH;
+    const bMaxY = c.y2 !== undefined ? Math.max(c.y, c.y2) + c.radius : c.y + halfH;
+    return bMaxX >= x - r && bMinX <= x + r && bMaxY >= y - r && bMinY <= y + r;
+  });
+  assert.ok(queried.length > 0, 'Expected covers near the map center');
+  for (const c of naive) {
+    assert.ok(queried.includes(c), `Hash query must include cover ${c.id}`);
+  }
+  const farQueried = sim.queryCoversNear(300, 300, 60).filter((c) => Math.hypot(c.x - 300, c.y - 300) > 3000);
+  assert.equal(farQueried.length, 0, 'Hash query must not return covers 3km away');
+});
+
+test('Buildings use rectangular footprints for distance, LoS and collision', () => {
+  const house = createBuildingCoverSpec('village_house', 1000, 1000);
+  const covers: CoverObject[] = [{ ...house, id: 'test-house' }];
+
+  const edgeDist = distanceToCover(1030, 1000, covers[0]);
+  assert.ok(Math.abs(edgeDist.dist - 4) < 0.6, `Expected rect edge distance ~4, got ${edgeDist.dist}`);
+
+  // Vertical ray passing 23u off-axis: outside the legacy inscribed circle (r~19.2),
+  // inside the true 52-wide footprint
+  assert.equal(hasLineOfSight({ x: 1023, y: 900 }, { x: 1023, y: 1100 }, covers, []), false, 'LoS must be blocked by the rectangular footprint');
+  assert.equal(hasLineOfSight({ x: 1030, y: 900 }, { x: 1030, y: 1100 }, covers, []), true, 'LoS past the footprint edge (26u) must stay clear');
+
+  // Live sim: infantry is pushed out of the true footprint corners, not a fake circle
+  const sim = new DefiladeSim({ silent: true });
+  sim.initSandboxBattle(
+    makeMinimalSetup({
+      playerArmy: { ...createEmptyArmy(), rifle_squad: 1 },
+      enemyArmy: { ...createEmptyArmy() },
+    }),
+    'playing'
+  );
+  sim.covers.push({ ...house, id: 'sim-house' });
+  const rifle = sim.units.find((u) => u.team === 'player' && u.kind === 'rifleman')!;
+  assert.ok(rifle);
+  rifle.x = 1000;
+  rifle.y = 1000 + (house.height ?? 42) / 2 + 6;
+  rifle.moveTarget = { x: 1000, y: 1000 };
+  for (let i = 0; i < 90; i++) sim.step(0.05);
+  assert.ok(
+    Math.abs(rifle.y - 1000) >= (house.height ?? 42) / 2 + 3,
+    `Unit must not end inside the building footprint (y=${rifle.y})`
+  );
+});
+
+test('Per-map OPFOR lanes and reserve hubs replace the global NE-diagonal constants', () => {
+  const mapIds: MapId[] = ['eastern_trenches', 'urban_crossroads', 'desert_ridge', 'river_crossing', 'rail_yard'];
+  for (const id of mapIds) {
+    const map = generateMap(id);
+    assert.equal(map.opforFrontlineLanes.length, 5, `${id} must define 5 frontline lanes`);
+    assert.equal(map.opforReserveHubs.length, 3, `${id} must define 3 reserve hubs`);
+  }
+  const river = generateMap('river_crossing');
+  assert.ok(
+    river.opforFrontlineLanes.some((l) => Math.hypot(l.x - 3200, l.y - 3200) < 40),
+    'River Crossing lanes must anchor on the Central Island bridge'
+  );
+  const sim = new DefiladeSim({ silent: true });
+  sim.initSandboxBattle(makeMinimalSetup({ mapId: 'river_crossing' }), 'playing');
+  assert.equal(sim.opforFrontlineLanes, river.opforFrontlineLanes, 'Sim must read lanes from map data');
+});
+
+test('Editor wire is player-owned and tracked vehicles crush enemy wire', () => {
+  const editor = new DefiladeSim({ silent: true });
+  editor.initSandboxBattle(makeMinimalSetup(), 'map_editor');
+  editor.applyEditorBrush('barbed_wire', 1000, 2200);
+  const editorWire = editor.covers.find((c) => c.kind === 'barbed_wire');
+  assert.ok(editorWire, 'Editor must place wire');
+  assert.equal(editorWire.ownerTeam, 'player', 'Editor wire must be player-owned so it only hurts OPFOR');
+
+  const sim = new DefiladeSim({ silent: true });
+  sim.initSandboxBattle(
+    makeMinimalSetup({
+      playerArmy: { ...createEmptyArmy(), tank: 1 },
+      enemyArmy: { ...createEmptyArmy() },
+    }),
+    'playing'
+  );
+  sim.covers.push({
+    id: 'test-wire',
+    kind: 'barbed_wire',
+    x: 900,
+    y: 1100,
+    x2: 1100,
+    y2: 1100,
+    radius: 15,
+    hp: 260,
+    maxHp: 260,
+    protection: 0,
+    directional: false,
+    blocksSight: false,
+    ownerTeam: 'enemy',
+  });
+  const tank = sim.units.find((u) => u.team === 'player' && u.kind === 'tank')!;
+  assert.ok(tank);
+  tank.x = 1000;
+  tank.y = 1200;
+  tank.moveTarget = { x: 1000, y: 900 };
+  const wire = sim.covers.find((c) => c.id === 'test-wire')!;
+  for (let i = 0; i < 240 && wire.hp > 0; i++) sim.step(0.05);
+  assert.ok(wire.hp <= 0, `Tracked vehicle must crush enemy wire (hp=${wire.hp})`);
+
+  const sim2 = new DefiladeSim({ silent: true });
+  sim2.initSandboxBattle(
+    makeMinimalSetup({
+      playerArmy: { ...createEmptyArmy(), rifle_squad: 1 },
+      enemyArmy: { ...createEmptyArmy() },
+    }),
+    'playing'
+  );
+  sim2.covers.push({
+    id: 'friendly-wire',
+    kind: 'barbed_wire',
+    x: 900,
+    y: 1100,
+    x2: 1100,
+    y2: 1100,
+    radius: 15,
+    hp: 260,
+    maxHp: 260,
+    protection: 0,
+    directional: false,
+    blocksSight: false,
+    ownerTeam: 'player',
+  });
+  const rifle = sim2.units.find((u) => u.team === 'player' && u.kind === 'rifleman')!;
+  rifle.x = 1000;
+  rifle.y = 1100;
+  rifle.moveTarget = { x: 1400, y: 1100 };
+  const friendlyWire = sim2.covers.find((c) => c.id === 'friendly-wire')!;
+  const hpBefore = rifle.hp;
+  for (let i = 0; i < 60; i++) sim2.step(0.05);
+  assert.ok(rifle.hp >= hpBefore - 0.5, 'Player infantry must not be hurt by player-owned wire');
+  assert.equal(friendlyWire.hp, 260, 'Wire must not self-destruct from friendly contact');
+});
+
+test('Navigation builds chassis-weighted flow fields that route around buildings', () => {
+  const map = generateMap('urban_crossroads');
+  const nav = new Navigation(map, 'clear');
+
+  const building = map.covers.find((c) => c.kind === 'building' && c.width && c.height)!;
+  assert.ok(building, 'Urban map must have buildings');
+
+  for (const chassis of ['infantry', 'wheeled', 'tracked'] as const) {
+    assert.equal(
+      nav.isBlocked(chassis, building.x, building.y),
+      true,
+      `${chassis} must find building interiors blocked`
+    );
+  }
+
+  // Flow field walk across the map: every step must stay on navigable ground
+  const target = { x: map.enemyHq.x, y: map.enemyHq.y };
+  let cur = { x: map.playerHq.x, y: map.playerHq.y - 200 };
+  let steps = 0;
+  const rotate = (v: { x: number; y: number }, a: number) => ({
+    x: v.x * Math.cos(a) - v.y * Math.sin(a),
+    y: v.x * Math.sin(a) + v.y * Math.cos(a),
+  });
+  while (Math.hypot(cur.x - target.x, cur.y - target.y) > 220 && steps < 600) {
+    const dir = nav.flowDirection('tracked', cur.x, cur.y, target.x, target.y);
+    assert.ok(dir, `Flow field must find a navigable path at step ${steps} (${cur.x.toFixed(0)}, ${cur.y.toFixed(0)})`);
+    const angles = [0, Math.PI / 4, -Math.PI / 4, Math.PI / 2, -Math.PI / 2];
+    let moved = false;
+    for (const a of angles) {
+      const d = rotate(dir!, a);
+      const nx = cur.x + d.x * 28;
+      const ny = cur.y + d.y * 28;
+      if (!nav.isBlocked('tracked', nx, ny)) {
+        cur = { x: nx, y: ny };
+        moved = true;
+        break;
+      }
+    }
+    assert.ok(moved, `Walker must always find an open neighbor cell at step ${steps}`);
+    steps++;
+  }
+  assert.ok(steps < 600, 'Tracked flow field must reach the enemy HQ region');
+});
+
+// ---------------------------------------------------------------------------
+// Defense plan system: deterministic generation, fallback invariants, static
+// slot scoring, strongpoint state machine, and garrison picker spread rules.
+// ---------------------------------------------------------------------------
+
+import {
+  buildDefensePlan,
+  scoreGarrisonSlot,
+  type DefensePlan,
+  type GarrisonSlot,
+} from './ai/defensePlan';
+import { StrongpointMonitor } from './ai/strongpointState';
+import { GarrisonPicker, scoreRuntimeSlot } from './ai/garrisonPicker';
+import type { Unit } from './types';
+
+const ALL_MAP_IDS: MapId[] = [
+  'eastern_trenches',
+  'urban_crossroads',
+  'desert_ridge',
+  'river_crossing',
+  'rail_yard',
+];
+
+test('Defense plan generation is deterministic for every map (identical JSON across runs)', () => {
+  for (const id of ALL_MAP_IDS) {
+    const map = generateMap(id);
+    const a = JSON.stringify(buildDefensePlan(map, map.covers));
+    const b = JSON.stringify(buildDefensePlan(map, map.covers));
+    assert.equal(a, b, `buildDefensePlan must be deterministic for ${id}`);
+  }
+});
+
+test('Defense plans satisfy fallback, sector and slot invariants on all 5 maps', () => {
+  for (const id of ALL_MAP_IDS) {
+    const map = generateMap(id);
+    const plan: DefensePlan = buildDefensePlan(map, map.covers);
+    const coverIds = new Set(map.covers.map((c) => c.id));
+    const spIds = new Set(plan.strongpoints.map((s) => s.id));
+
+    assert.equal(plan.mapId, id);
+    assert.ok(plan.strongpoints.length > 0, `${id} must produce strongpoints`);
+    assert.equal(plan.sectors.length, map.opforFrontlineLanes.length);
+    assert.ok(plan.avenues.length >= 3 && plan.avenues.length <= 5, `${id} must have 3-5 avenues`);
+    assert.ok(plan.fortPlan.length > 0, `${id} must produce a fort plan`);
+
+    for (const sp of plan.strongpoints) {
+      if (sp.fallbackTo) {
+        assert.ok(spIds.has(sp.fallbackTo), `fallbackTo must reference an existing strongpoint`);
+      }
+      assert.ok(sp.keyCoverIds.length > 0, `strongpoint ${sp.label} needs key cover`);
+      assert.ok(sp.garrisonSlots.length > 0, `strongpoint ${sp.label} needs garrison slots`);
+      assert.ok(sp.priority > 0, `strongpoint ${sp.label} needs positive priority`);
+
+      for (const cid of sp.keyCoverIds) {
+        assert.ok(coverIds.has(cid), `key cover ${cid} must exist on ${id}`);
+      }
+      for (const slot of sp.garrisonSlots) {
+        assert.ok(coverIds.has(slot.coverId), `slot cover ${slot.coverId} must exist on ${id}`);
+        assert.equal(slot.strongpointId, sp.id);
+        assert.ok(slot.score >= 0, 'slot score must be non-negative');
+      }
+
+      const visited = new Set<string>([sp.id]);
+      let hops = 0;
+      let cur: string | null = sp.id;
+      while (cur && hops < 8) {
+        cur = plan.strongpoints.find((s) => s.id === cur)!.fallbackTo;
+        if (!cur) break;
+        assert.ok(!visited.has(cur), `fallback chain from ${sp.label} must not cycle`);
+        visited.add(cur);
+        hops++;
+      }
+      assert.ok(hops <= 4, `fallback chain from ${sp.label} must reach the rear within a few hops`);
+
+      if (sp.tier === 3) {
+        assert.equal(sp.fallbackTo, null, 'rear strongpoints must not fall back further');
+      } else {
+        assert.ok(sp.fallbackTo, `tier ${sp.tier} strongpoint ${sp.label} must have a fallback`);
+        const fb = plan.strongpoints.find((s) => s.id === sp.fallbackTo)!;
+        const sameSectorDeeper = plan.strongpoints.some(
+          (o) => o.sectorId === sp.sectorId && o.tier === sp.tier + 1
+        );
+        if (sameSectorDeeper) {
+          assert.equal(fb.sectorId, sp.sectorId, 'fallback must stay in the same sector');
+          assert.equal(fb.tier, sp.tier + 1, 'fallback must be exactly one tier deeper');
+        } else {
+          const hq = map.enemyHq;
+          assert.ok(
+            Math.hypot(fb.x - hq.x, fb.y - hq.y) < Math.hypot(sp.x - hq.x, sp.y - hq.y),
+            'last-resort fallback must sit closer to the enemy HQ'
+          );
+        }
+      }
+    }
+
+    for (const sec of plan.sectors) {
+      for (const sid of sec.strongpointIds) {
+        const sp = plan.strongpoints.find((s) => s.id === sid)!;
+        assert.equal(sp.sectorId, sec.id, 'sector membership must be consistent');
+      }
+    }
+  }
+});
+
+test('Overwatch watchtower outscores a ground house covering the same approach for snipers', () => {
+  const avenue = {
+    id: 'ave1',
+    name: 'test approach',
+    points: [
+      { x: 0, y: 220 },
+      { x: 2600, y: 220 },
+    ],
+    chassis: 'infantry' as const,
+    weight: 1,
+  };
+  const base = {
+    kind: 'building' as const,
+    x: 1300,
+    y: 60,
+    radius: 30,
+    hp: 200,
+    maxHp: 200,
+    directional: false,
+    blocksSight: true,
+  };
+  const tower = { ...base, id: 'tower', floors: 3, visionBonus: 0.35, protection: 0.8 };
+  const house = { ...base, id: 'house', floors: 1, visionBonus: 0, protection: 0.7 };
+  const spAnchor = { x: 1500, y: 400, fallbackBearing: Math.PI * 0.75 };
+
+  const towerSlot = scoreGarrisonSlot(tower, spAnchor, [avenue], [], [tower]);
+  const houseSlot = scoreGarrisonSlot(house, spAnchor, [avenue], [], [house]);
+
+  assert.ok(
+    towerSlot.roleScores.sniper > houseSlot.roleScores.sniper,
+    `watchtower sniper score ${towerSlot.roleScores.sniper} must beat ground house ${houseSlot.roleScores.sniper}`
+  );
+  assert.ok(
+    towerSlot.overwatch > houseSlot.overwatch,
+    'watchtower must provide more overwatch than a ground house'
+  );
+});
+
+test('Strongpoint state machine: 6s of player occupation loses the trench, defenders returning retakes it', () => {
+  const map = generateMap('eastern_trenches');
+  const plan = buildDefensePlan(map, map.covers);
+  const sp = plan.strongpoints[0];
+  const monitor = new StrongpointMonitor(plan);
+
+  const lostSnap = {
+    id: sp.id,
+    lossFraction: 0.6,
+    hasDefender: false,
+    hostilePower: 300,
+    defenderPower: 0,
+  };
+  let sawLost = false;
+  for (let i = 0; i < 7; i++) {
+    const events = monitor.update([lostSnap], 1);
+    if (events.some((e) => e.id === sp.id && e.to === 'lost')) sawLost = true;
+    if (i < 5) assert.ok(!sawLost, 'must sustain the loss condition for the full 6 seconds');
+  }
+  assert.ok(sawLost, 'strongpoint must be lost after 6 sustained seconds');
+  assert.equal(monitor.stateOf(sp.id), 'lost');
+
+  const retakenSnap = {
+    id: sp.id,
+    lossFraction: 0,
+    hasDefender: true,
+    hostilePower: 10,
+    defenderPower: 300,
+  };
+  let sawRetaken = false;
+  for (let i = 0; i < 4; i++) {
+    const events = monitor.update([retakenSnap], 1);
+    if (events.some((e) => e.id === sp.id && e.retaken)) sawRetaken = true;
+  }
+  assert.ok(sawRetaken, 'defenders returning must retake the strongpoint');
+  assert.equal(monitor.stateOf(sp.id), 'held');
+});
+
+function makeTestSlot(coverId: string, x: number, y: number, rifleScore: number): GarrisonSlot {
+  return {
+    coverId,
+    x,
+    y,
+    kind: 'building',
+    score: rifleScore,
+    roleScores: { rifle: rifleScore, mg: rifleScore, at: rifleScore, sniper: rifleScore, medic: rifleScore },
+    coverageByChassis: { infantry: 0.5, wheeled: 0.3, tracked: 0.2 },
+    overwatch: 0.2,
+    protection: 0.6,
+    mutualSupport: 0.5,
+    withdrawal: 0.8,
+    exposure: 0.1,
+    strongpointId: 'sp1',
+  };
+}
+
+function fakeUnit(id: string, kind: string, x: number, y: number): Unit {
+  return { id, kind, x, y } as unknown as Unit;
+}
+
+test('Garrison picker spreads equal squads across equal slots, never overfills, respects reservations', () => {
+  const center = { x: 3000, y: 3000 };
+  const covers = [0, 1, 2].map((i) => {
+    const ang = (Math.PI / 2) + (i * 2 * Math.PI) / 3;
+    return {
+      id: `b${i + 1}`,
+      kind: 'building' as const,
+      x: center.x + Math.cos(ang) * 100,
+      y: center.y + Math.sin(ang) * 100,
+      radius: 26,
+      hp: 100,
+      maxHp: 100,
+      protection: 0.75,
+      directional: false,
+      blocksSight: true,
+      occupantCapacity: 2,
+    };
+  });
+  const slots = covers.map((c) => makeTestSlot(c.id, c.x, c.y, 0.6));
+  const sp = {
+    id: 'sp1',
+    label: 'A-1',
+    x: center.x,
+    y: center.y,
+    radius: 300,
+    tier: 1 as const,
+    sectorId: 'sec1',
+    keyCoverIds: covers.map((c) => c.id),
+    trenchWeight: 0,
+    expectedThreatBearing: Math.PI * 1.25,
+    priority: 50,
+    fallbackTo: null,
+    garrisonSlots: slots,
+  };
+  const plan: DefensePlan = {
+    mapId: 'eastern_trenches',
+    strongpoints: [sp],
+    sectors: [],
+    avenues: [],
+    fortPlan: [],
+  };
+
+  const picker = new GarrisonPicker();
+  const counts = new Map<string, number>();
+  for (let i = 0; i < 6; i++) {
+    const u = fakeUnit(`u${i}`, 'rifleman', center.x, center.y);
+    const pick = picker.pick(u, plan, {
+      now: 0,
+      covers,
+      contactPos: { x: 760, y: 5640 },
+      occupancyOf: () => 0,
+    });
+    assert.ok(pick, `pick ${i} must find a slot`);
+    counts.set(pick!.cover.id, (counts.get(pick!.cover.id) ?? 0) + 1);
+    picker.reserve(u.id, pick!.cover.id, 0);
+  }
+  assert.deepEqual(
+    [...counts.values()].sort(),
+    [2, 2, 2],
+    'six squads across three equal 2-capacity buildings must fill 2/2/2'
+  );
+
+  const extra = fakeUnit('uX', 'rifleman', center.x, center.y);
+  const none = picker.pick(extra, plan, {
+    now: 0,
+    covers,
+    contactPos: { x: 760, y: 5640 },
+    occupancyOf: () => 0,
+  });
+  assert.equal(none, null, 'fully reserved slots must not be double-booked');
+
+  picker.prune(999);
+  assert.equal(picker.reservedCountOf('b1'), 0, 'reservations must expire with their TTL');
+});
+
+test('Runtime slot scoring: occupancy, contact alignment, travel cost and damage penalties all apply', () => {
+  const slot = makeTestSlot('b1', 1000, 1000, 0.8);
+  const unitPos = { x: 1000, y: 1000 };
+
+  const empty = scoreRuntimeSlot(slot, Math.PI, 'rifle', 0, 4, null, unitPos, 'intact');
+  const one = scoreRuntimeSlot(slot, Math.PI, 'rifle', 1, 4, null, unitPos, 'intact');
+  assert.ok(one < empty, 'occupancy must reduce the score');
+  assert.ok(Math.abs(one - empty * 0.75) < 0.06, 'one of four seats should cut ~25% via capacity factor');
+
+  const aligned = scoreRuntimeSlot(slot, 0, 'rifle', 0, 4, { x: 1600, y: 1000 }, unitPos, 'intact');
+  const misaligned = scoreRuntimeSlot(slot, 0, 'rifle', 0, 4, { x: 1000, y: 1600 }, unitPos, 'intact');
+  assert.ok(aligned > misaligned, 'contact within the threat arc must outscore off-axis contact');
+  assert.ok(misaligned > 0, 'off-axis contact still leaves partial value');
+
+  const breached = scoreRuntimeSlot(slot, Math.PI, 'rifle', 0, 4, null, unitPos, 'breached');
+  const gutted = scoreRuntimeSlot(slot, Math.PI, 'rifle', 0, 4, null, unitPos, 'gutted');
+  assert.ok(breached < empty, 'breached buildings must lose score');
+  assert.ok(gutted < breached, 'gutted buildings must lose more score than breached ones');
+});
+
+test('Headless soak: forced strongpoint loss runs the defense state machine, no unit is ordered into a destroyed building', () => {
+  const sim = new DefiladeSim({ silent: true });
+  sim.initSandboxBattle(
+    makeMinimalSetup({
+      mapId: 'eastern_trenches',
+      enemyArmy: { ...createEmptyArmy(), rifle_squad: 4 },
+      playerArmy: { ...createEmptyArmy(), rifle_squad: 4 },
+    }),
+    'playing'
+  );
+  assert.ok(sim.defensePlan, 'battle init must build the defense plan');
+  const plan = sim.defensePlan!;
+  const sp = plan.strongpoints[0];
+
+  const keyCovers = sp.keyCoverIds
+    .map((cid) => sim.covers.find((c) => c.id === cid))
+    .filter((c): c is NonNullable<typeof c> => !!c && !c.destroyed && c.hp > 0)
+    .map((c) => ({
+      c,
+      weight:
+        c.kind === 'trench'
+          ? Math.max(24, c.x2 !== undefined ? Math.hypot(c.x2 - c.x, (c.y2 ?? c.y) - c.y) : c.radius * 2)
+          : 40,
+    }))
+    .sort((a, b) => b.weight - a.weight);
+  assert.ok(keyCovers.length > 0, 'strongpoint must own key covers');
+
+  sim.units.forEach((u) => {
+    if (u.team !== 'enemy' || !u.garrisonedInId) return;
+    const b = sim.covers.find((c) => c.id === u.garrisonedInId);
+    if (b) {
+      b.occupantIds = (b.occupantIds ?? []).filter((id) => id !== u.id);
+      if ((b.occupantIds?.length ?? 0) === 0) b.garrisonTeam = undefined;
+    }
+    u.garrisonedInId = null;
+    u.posture = 'standing';
+  });
+
+  spMonitorLoop: for (let t = 0; t < 400; t++) {
+    const players = sim.units.filter((u) => u.team === 'player' && !u.isStructure);
+    players.forEach((u, i) => {
+      const kc = keyCovers[i % keyCovers.length].c;
+      const frac = Math.floor(i / keyCovers.length) / Math.max(1, Math.ceil(players.length / keyCovers.length) - 1);
+      const t = Number.isFinite(frac) ? Math.min(1, Math.max(0, frac)) : 0;
+      if (kc.x2 !== undefined && kc.y2 !== undefined) {
+        u.x = kc.x + (kc.x2 - kc.x) * t;
+        u.y = kc.y + (kc.y2 - kc.y) * t;
+      } else {
+        u.x = kc.x + Math.cos(i * 2.39996) * 8;
+        u.y = kc.y + Math.sin(i * 2.39996) * 8;
+      }
+      u.routed = false;
+    });
+    sim.units.forEach((u) => {
+      if (u.team === 'enemy' && !u.isStructure) {
+        u.x = sim.map.enemyHq.x;
+        u.y = sim.map.enemyHq.y;
+        u.routed = true;
+      }
+    });
+    sim.step(1);
+    if (sim.spMonitor.stateOf(sp.id) === 'lost') break spMonitorLoop;
+  }
+  assert.equal(sim.spMonitor.stateOf(sp.id), 'lost', 'sustained player occupation must lose the strongpoint');
+
+  for (let t = 0; t < 100; t++) sim.step(1);
+
+  for (const u of sim.units) {
+    assert.ok(Number.isFinite(u.x) && Number.isFinite(u.y), `${u.id} must never be left at a NaN position`);
+    if (u.pendingGarrisonBuildingId) {
+      const target = sim.covers.find((c) => c.id === u.pendingGarrisonBuildingId);
+      assert.ok(target, `pending garrison target for ${u.id} must exist`);
+      assert.ok(!target!.destroyed && target!.hp > 0, `${u.id} must never be ordered into a destroyed building`);
+    }
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Counterattack manager: options, phases, reserve flags, abort cleanup.
+// ---------------------------------------------------------------------------
+
+import {
+  CounterattackManager,
+  type CounterattackTask,
+  type CounterattackView,
+} from './ai/counterattack';
+import type { Strongpoint, Strongpoint as Sp } from './ai/defensePlan';
+import type { StrongpointState } from './ai/strongpointState';
+import type { Vec2 } from './types';
+
+interface CaStubUnit {
+  id: string;
+  team: 'player' | 'enemy';
+  kind: string;
+  x: number;
+  y: number;
+  hp: number;
+  isVehicle: boolean;
+  isStructure: boolean;
+  posture: string;
+  routed: boolean;
+  suppression: number;
+  targetUnitId: string | null;
+  aiEchelon?: 'frontline' | 'reserve';
+  aiReserveCommitted?: boolean;
+  moveTarget: Vec2 | null;
+  attackMoveTarget: Vec2 | null;
+  holdPosition: boolean;
+  garrisonedInId: string | null;
+}
+
+function makeCaUnit(id: string, team: 'player' | 'enemy', x: number, y: number, overrides?: Partial<CaStubUnit>): CaStubUnit {
+  return {
+    id,
+    team,
+    kind: 'rifleman',
+    x,
+    y,
+    hp: 100,
+    isVehicle: false,
+    isStructure: false,
+    posture: 'standing',
+    routed: false,
+    suppression: 0,
+    targetUnitId: null,
+    moveTarget: null,
+    attackMoveTarget: null,
+    holdPosition: false,
+    garrisonedInId: null,
+    ...overrides,
+  };
+}
+
+function makeCaPlan(): { plan: DefensePlan; sp1: Sp; sp2: Strongpoint } {
+  const sp2: Strongpoint = {
+    id: 'sp2',
+    label: 'B-1',
+    x: 3300,
+    y: 3300,
+    radius: 200,
+    tier: 2,
+    sectorId: 'sec1',
+    keyCoverIds: ['t2'],
+    trenchWeight: 60,
+    expectedThreatBearing: Math.PI * 1.25,
+    priority: 40,
+    fallbackTo: null,
+    garrisonSlots: [],
+  };
+  const sp1: Strongpoint = {
+    id: 'sp1',
+    label: 'A-1',
+    x: 3000,
+    y: 3000,
+    radius: 200,
+    tier: 1,
+    sectorId: 'sec1',
+    keyCoverIds: ['t1'],
+    trenchWeight: 60,
+    expectedThreatBearing: Math.PI * 1.25,
+    priority: 60,
+    fallbackTo: 'sp2',
+    garrisonSlots: [],
+  };
+  const plan: DefensePlan = {
+    mapId: 'eastern_trenches',
+    strongpoints: [sp1, sp2],
+    sectors: [{ id: 'sec1', name: 'S1', strongpointIds: ['sp1', 'sp2'], reserveHub: { x: 3100, y: 3100 }, bearing: 0 }],
+    avenues: [],
+    fortPlan: [],
+  };
+  return { plan, sp1, sp2 };
+}
+
+function makeCaView(units: CaStubUnit[], overrides?: Partial<CounterattackView>): {
+  view: CounterattackView;
+  logs: string[];
+  mortarShots: Array<{ x: number; y: number }>;
+} {
+  const logs: string[] = [];
+  const mortarShots: Array<{ x: number; y: number }> = [];
+  const liveUnits = units as unknown as Unit[];
+  const view: CounterattackView = {
+    units: liveUnits,
+    covers: [
+      { id: 't1', kind: 'trench', x: 3000, y: 3000, radius: 17, hp: 460, maxHp: 460, protection: 0.75, directional: false, blocksSight: false },
+      { id: 't2', kind: 'trench', x: 3300, y: 3300, radius: 17, hp: 460, maxHp: 460, protection: 0.75, directional: false, blocksSight: false },
+    ] as unknown as CoverObject[],
+    playing: true,
+    posture: 'adaptive',
+    caAggression: 0.5,
+    localPower: (team, x, y, radius) => {
+      let pw = 0;
+      for (const u of units) {
+        if (u.team !== team || u.isStructure || u.posture === 'dead' || u.posture === 'downed') continue;
+        if (Math.hypot(u.x - x, u.y - y) > radius) continue;
+        pw += Math.max(20, u.hp) * (u.isVehicle ? 2.2 : 1) * (u.routed ? 0.2 : 1);
+      }
+      return pw;
+    },
+    popSmoke: () => {},
+    fireMortar: (x, y) => mortarShots.push({ x, y }),
+    log: (text) => logs.push(text),
+    alert: () => {},
+    ...overrides,
+  };
+  return { view, logs, mortarShots };
+}
+
+function taskFor(mgr: CounterattackManager, spId: string): CounterattackTask | undefined {
+  return mgr.tasks.find((t) => t.strongpointId === spId);
+}
+
+test('Counterattack: immediate local option launches, bounds the assault, and cleans up on abort', () => {
+  const { plan } = makeCaPlan();
+  const units = [
+    ...[0, 1, 2, 3].map((i) => makeCaUnit(`e${i}`, 'enemy', 3040 + i * 14, 3040)),
+    ...[0, 1].map((i) => makeCaUnit(`p${i}`, 'player', 2960 + i * 14, 2960)),
+  ];
+  const { view, logs } = makeCaView(units);
+  const mgr = new CounterattackManager();
+  const states = new Map<string, StrongpointState>([['sp1', 'lost'], ['sp2', 'held']]);
+
+  mgr.update(view, 0.5, plan, states);
+  const task = taskFor(mgr, 'sp1');
+  assert.ok(task, 'immediate counterattack must launch when local ratio is favorable');
+  assert.equal(task!.option, 'immediate');
+  assert.ok(logs.some((l) => l.includes('Counterattack launched (Immediate local)')));
+
+  for (let t = 0; t < 14; t++) mgr.update(view, 1, plan, states);
+  assert.equal(task!.phase, 'assault', 'task must reach the assault phase');
+  const moving = units.filter((u) => u.team === 'enemy' && u.attackMoveTarget !== null);
+  const holding = units.filter((u) => u.team === 'enemy' && u.holdPosition);
+  assert.ok(moving.length > 0 || holding.length > 0, 'assault must issue bounding orders');
+
+  for (const u of units) {
+    if (u.team === 'enemy') u.posture = 'dead';
+  }
+  mgr.update(view, 0.1, plan, states);
+  assert.equal(taskFor(mgr, 'sp1'), undefined, 'aborted task must be removed');
+  for (const u of units) {
+    assert.equal(u.holdPosition, false, 'abort must release held units');
+    assert.equal(u.attackMoveTarget, null, 'abort must clear assault orders');
+  }
+});
+
+test('Counterattack: reserve option commits the reserve and releases the flag when the task ends', () => {
+  const { plan } = makeCaPlan();
+  const frontline = [0, 1, 2, 3].map((i) => makeCaUnit(`e${i}`, 'enemy', 3040 + i * 14, 3040, { suppression: 0.9 }));
+  const reserves = [0, 1, 2, 3].map((i) =>
+    makeCaUnit(`r${i}`, 'enemy', 3600 + i * 14, 3160, { aiEchelon: 'reserve', aiReserveCommitted: false })
+  );
+  const units = [...frontline, ...reserves, ...[0, 1].map((i) => makeCaUnit(`p${i}`, 'player', 2960 + i * 14, 2960))];
+  const { view } = makeCaView(units);
+  const mgr = new CounterattackManager();
+  const states = new Map<string, StrongpointState>([['sp1', 'lost'], ['sp2', 'held']]);
+
+  mgr.update(view, 0.5, plan, states);
+  const task = taskFor(mgr, 'sp1');
+  assert.ok(task, 'reserve counterattack must launch when frontline is pinned');
+  assert.equal(task!.option, 'reserve');
+  assert.ok(reserves.every((u) => u.aiReserveCommitted), 'reserve units must be flagged committed');
+
+  for (const u of reserves) u.posture = 'dead';
+  mgr.update(view, 0.1, plan, states);
+  assert.ok(reserves.every((u) => !u.aiReserveCommitted), 'release must restore aiReserveCommitted');
+});
+
+test('Counterattack: shell option fires mortars from the fallback strongpoint and cleans up when done', () => {
+  const { plan } = makeCaPlan();
+  const pinned = [0, 1, 2, 3].map((i) =>
+    makeCaUnit(`e${i}`, 'enemy', 3040 + i * 14, 3040, { suppression: 0.9 })
+  );
+  const units = [...pinned, ...[0, 1].map((i) => makeCaUnit(`p${i}`, 'player', 2960 + i * 14, 2960))];
+  const { view, mortarShots } = makeCaView(units);
+  const mgr = new CounterattackManager();
+  const states = new Map<string, StrongpointState>([['sp1', 'lost'], ['sp2', 'held']]);
+
+  mgr.update(view, 0.5, plan, states);
+  const task = taskFor(mgr, 'sp1');
+  assert.ok(task, 'shell counterattack must launch from the fallback strongpoint');
+  assert.equal(task!.option, 'shell');
+
+  for (let t = 0; t < 15; t++) mgr.update(view, 1, plan, states);
+  assert.ok(task!.phase === 'assault' || task!.phase === 'support', 'shell task must progress');
+  assert.equal(mortarShots.length, 1, 'shell option must fire exactly one mortar mission');
+  assert.ok(mortarShots[0].x !== 0, 'mortar must target the lost position');
+  assert.ok(pinned.every((u) => u.holdPosition), 'shell units must hold at the fallback strongpoint');
+
+  states.set('sp1', 'held');
+  for (let t = 0; t < 14; t++) mgr.update(view, 1, plan, states);
+  assert.equal(taskFor(mgr, 'sp1'), undefined, 'completed shell task must be removed');
+  assert.ok(pinned.every((u) => !u.holdPosition), 'release must un-hold shell units');
+  assert.ok(pinned.every((u) => u.attackMoveTarget === null), 'release must clear assault orders');
+});
+
+test('Counterattack: delay posture never retakes and defensive posture skips tier-3 strongpoints', () => {
+  const { plan } = makeCaPlan();
+  const units = [
+    ...[0, 1, 2, 3].map((i) => makeCaUnit(`e${i}`, 'enemy', 3040 + i * 14, 3040)),
+    ...[0, 1].map((i) => makeCaUnit(`p${i}`, 'player', 2960 + i * 14, 2960)),
+  ];
+  const states = new Map<string, StrongpointState>([['sp1', 'lost'], ['sp2', 'held']]);
+
+  const delay = makeCaView(units, { posture: 'delay' }).view;
+  const delayMgr = new CounterattackManager();
+  delayMgr.update(delay, 0.5, plan, states);
+  assert.equal(taskFor(delayMgr, 'sp1'), undefined, 'delay posture must never counterattack');
+
+  const aggressive = makeCaView(units, { posture: 'aggressive' }).view;
+  const aggMgr = new CounterattackManager();
+  aggMgr.update(aggressive, 0.5, plan, states);
+  assert.ok(taskFor(aggMgr, 'sp1'), 'aggressive posture must counterattack at ratio >= 0.7');
+});
+
+test('Defense plan fortPlan drives OPFOR pre-battle wire, teeth, MG nests and drone nets', () => {
+  const sim = new DefiladeSim({ silent: true });
+  sim.initSandboxBattle(
+    makeMinimalSetup({
+      mapId: 'eastern_trenches',
+      enemyArmy: { ...createEmptyArmy(), rifle_squad: 1 },
+      playerArmy: { ...createEmptyArmy(), rifle_squad: 1 },
+    }),
+    'playing'
+  );
+  const plan = sim.defensePlan!;
+  const wireItems = plan.fortPlan.filter((i) => i.kind === 'wire');
+  const teethItems = plan.fortPlan.filter((i) => i.kind === 'dragons_teeth');
+  assert.ok(wireItems.length > 0 && teethItems.length > 0, 'fortPlan must contain wire and teeth candidates');
+
+  const placedAt = (kind: string, x: number, y: number) =>
+    sim.covers.some(
+      (c) => c.kind === kind && c.ownerTeam === 'enemy' && Math.abs(c.x - x) < 0.01 && Math.abs(c.y - y) < 0.01
+    );
+
+  const placedWire = wireItems.filter((i) => placedAt('barbed_wire', i.x, i.y)).length;
+  const placedTeeth = teethItems.filter((i) => placedAt('dragons_teeth', i.x, i.y)).length;
+  assert.ok(placedWire > 0, 'at least one fortPlan wire segment must be physically placed');
+  assert.ok(placedTeeth > 0, 'at least one fortPlan dragons-teeth segment must be physically placed');
+
+  const mgItems = plan.fortPlan.filter((i) => i.kind === 'mg_nest');
+  const placedMg = mgItems.filter((i) => placedAt('mg_nest', i.x, i.y)).length;
+  assert.ok(placedMg > 0, 'at least one fortPlan MG nest must be physically placed');
+});

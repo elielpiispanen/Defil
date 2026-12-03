@@ -1,5 +1,26 @@
-import { dist, pointToSegment } from './iso';
+import { clamp, dist, pointToSegment } from './iso';
 import type { CoverObject, SmokeCloud, Unit, Vec2 } from './types';
+import { resolveCoverCandidates, type CoverSource } from './spatialHash';
+
+const blockedScratch: CoverObject[] = [];
+
+export interface CoverRect {
+  minX: number;
+  minY: number;
+  maxX: number;
+  maxY: number;
+}
+
+/**
+ * Axis-aligned rectangular footprint for covers with explicit width/height
+ * (buildings, pillboxes, dugouts). Returns null for circle/segment covers.
+ */
+export function getCoverRect(c: CoverObject): CoverRect | null {
+  if (c.width === undefined || c.height === undefined) return null;
+  const hw = c.width * 0.5;
+  const hh = c.height * 0.5;
+  return { minX: c.x - hw, minY: c.y - hh, maxX: c.x + hw, maxY: c.y + hh };
+}
 
 export interface CoverEvaluation {
   coverId: string | null;
@@ -9,8 +30,26 @@ export interface CoverEvaluation {
   inTrench: boolean;
 }
 
+function distanceToRect(px: number, py: number, rect: CoverRect): { dist: number; cx: number; cy: number } {
+  const cx = clamp(px, rect.minX, rect.maxX);
+  const cy = clamp(py, rect.minY, rect.maxY);
+  if (cx === px && cy === py) {
+    const left = px - rect.minX;
+    const right = rect.maxX - px;
+    const top = py - rect.minY;
+    const bottom = rect.maxY - py;
+    const m = Math.min(left, right, top, bottom);
+    if (m === left) return { dist: 0, cx: rect.minX, cy: py };
+    if (m === right) return { dist: 0, cx: rect.maxX, cy: py };
+    if (m === top) return { dist: 0, cx: px, cy: rect.minY };
+    return { dist: 0, cx: px, cy: rect.maxY };
+  }
+  return { dist: dist(px, py, cx, cy), cx, cy };
+}
+
 /**
- * Compute distance from a world point (px, py) to a cover object (circle or segment).
+ * Compute distance from a world point (px, py) to a cover object
+ * (circle, segment or rectangular footprint).
  */
 export function distanceToCover(
   px: number,
@@ -20,6 +59,10 @@ export function distanceToCover(
   if (cover.x2 !== undefined && cover.y2 !== undefined) {
     const seg = pointToSegment(px, py, cover.x, cover.y, cover.x2, cover.y2);
     return { dist: Math.max(0, seg.dist - cover.radius), cx: seg.cx, cy: seg.cy };
+  }
+  const rect = getCoverRect(cover);
+  if (rect) {
+    return distanceToRect(px, py, rect);
   }
   const d = dist(px, py, cover.x, cover.y);
   return { dist: Math.max(0, d - cover.radius), cx: cover.x, cy: cover.y };
@@ -267,10 +310,11 @@ export function isPointBlockedByDragonsTeeth(
   x: number,
   y: number,
   unitRadius: number,
-  covers: CoverObject[]
+  covers: CoverSource
 ): boolean {
-  for (let i = 0; i < covers.length; i++) {
-    const c = covers[i];
+  const candidates = resolveCoverCandidates(covers, x - 64, y - 64, x + 64, y + 64, blockedScratch);
+  for (let i = 0; i < candidates.length; i++) {
+    const c = candidates[i];
     if (c.kind !== 'dragons_teeth' || c.destroyed || c.hp <= 0) continue;
     const { dist: d } = distanceToCover(x, y, c);
     if (d <= unitRadius * 0.65) {
@@ -287,10 +331,11 @@ export function isPointBlockedByRockRidge(
   x: number,
   y: number,
   unitRadius: number,
-  covers: CoverObject[]
+  covers: CoverSource
 ): boolean {
-  for (let i = 0; i < covers.length; i++) {
-    const c = covers[i];
+  const candidates = resolveCoverCandidates(covers, x - 96, y - 96, x + 96, y + 96, blockedScratch);
+  for (let i = 0; i < candidates.length; i++) {
+    const c = candidates[i];
     if (c.kind !== 'rock_ridge' || c.destroyed || c.hp <= 0) continue;
     const { dist: d } = distanceToCover(x, y, c);
     if (d <= unitRadius * 0.55) {

@@ -1,10 +1,25 @@
 import { drawArchitecturalBuilding } from './buildingRenderer';
 import { FACTIONS } from './factions';
 import { FOG_CELL_H, FOG_CELL_W, FOG_GRID_H, FOG_GRID_W, isUnitSpottedByFog } from './fog';
-import { type CameraState, clamp, isoToWorld, worldToIso, worldToScreen } from './iso';
+import { type CameraState, clamp, isoToWorld, screenToWorld, worldToIso, worldToScreen } from './iso';
 import { computeLosFan } from './los';
 import { DEPLOY_DIAG_THRESHOLD, WORLD_H, WORLD_W } from './maps';
 import type { DefiladeSim } from './simulation';
+import {
+  computeBridge,
+} from './computeBridge';
+import {
+  ISO_OFFSET_X,
+  ISO_OFFSET_Y,
+  ISO_SPAN_H,
+  ISO_SPAN_W,
+  paintTerrainBake,
+  stampCrater,
+  TERRAIN_BUF_H,
+  TERRAIN_BUF_W,
+  TERRAIN_SCALE,
+  type TerrainBakeData,
+} from './terrainBake';
 import type {
   CoverObject,
   CreepingBarragePreview,
@@ -16,15 +31,6 @@ import type {
   Vec2,
 } from './types';
 
-// Offscreen terrain buffer spans the projected isometric diamond of 6400x6400 world
-const ISO_OFFSET_X = 5800;
-const ISO_OFFSET_Y = 320;
-const ISO_SPAN_W = 11600;
-const ISO_SPAN_H = 6160;
-const TERRAIN_SCALE = 0.22;
-const TERRAIN_BUF_W = Math.round(ISO_SPAN_W * TERRAIN_SCALE);
-const TERRAIN_BUF_H = Math.round(ISO_SPAN_H * TERRAIN_SCALE);
-
 export interface SelectionMarquee {
   startX: number;
   startY: number;
@@ -33,465 +39,109 @@ export interface SelectionMarquee {
   active: boolean;
 }
 
-function hash2d(ix: number, iy: number, seed: number): number {
-  let n = ix * 374761393 + iy * 668265263 + seed * 1442695041;
-  n = (n ^ (n >> 13)) * 1274126177;
-  return ((n ^ (n >> 16)) >>> 0) / 4294967295;
-}
-
-function valueNoise(x: number, y: number, seed: number): number {
-  const ix = Math.floor(x);
-  const iy = Math.floor(y);
-  const fx = x - ix;
-  const fy = y - iy;
-  const ux = fx * fx * (3 - 2 * fx);
-  const uy = fy * fy * (3 - 2 * fy);
-  const a = hash2d(ix, iy, seed);
-  const b = hash2d(ix + 1, iy, seed);
-  const c = hash2d(ix, iy + 1, seed);
-  const d = hash2d(ix + 1, iy + 1, seed);
-  return a + (b - a) * ux + (c - a) * uy + (a - b - c + d) * ux * uy;
-}
-
-function fbm(x: number, y: number, seed: number): number {
-  return (
-    valueNoise(x, y, seed) * 0.54 +
-    valueNoise(x * 2.1, y * 2.1, seed + 17) * 0.3 +
-    valueNoise(x * 4.7, y * 4.7, seed + 53) * 0.16
-  );
-}
-
-function hexToRgb(hex: string): [number, number, number] {
-  const h = hex.replace('#', '');
-  return [
-    parseInt(h.slice(0, 2), 16),
-    parseInt(h.slice(2, 4), 16),
-    parseInt(h.slice(4, 6), 16),
-  ];
+function terrainBakeDataFromSim(sim: DefiladeSim): TerrainBakeData {
+  return {
+    mapId: sim.mapId,
+    theme: sim.map.theme,
+    roads: sim.map.roads,
+    railTracks: sim.map.railTracks ?? [],
+    hills: sim.map.hills,
+    forests: sim.map.forests,
+    marshes: sim.marshes,
+    covers: sim.covers,
+  };
 }
 
 export class IsometricRenderer {
   private terrainCanvas: HTMLCanvasElement | null = null;
   private terrainCtx: CanvasRenderingContext2D | null = null;
-  private bakedMapId: MapId | null = null;
-  private bakedMarshCount = -1;
+  private terrainBitmap: ImageBitmap | null = null;
+  private decalCanvas: HTMLCanvasElement | null = null;
+  private decalCtx: CanvasRenderingContext2D | null = null;
+  private bakeKey: string | null = null;
+  private readonly losFanCache = new Map<string, { key: string; rays: Float32Array }>();
+  private readonly losFanPending = new Map<string, string>();
+
+  constructor() {
+    computeBridge.setLosFanHandler((unitKey, rays) => {
+      const key = this.losFanPending.get(unitKey);
+      if (key !== undefined) {
+        this.losFanCache.set(unitKey, { key, rays });
+        this.losFanPending.delete(unitKey);
+      }
+    });
+  }
 
   public resetTerrain() {
-    this.bakedMapId = null;
-    this.bakedMarshCount = -1;
+    this.bakeKey = null;
+    if (this.terrainBitmap) {
+      this.terrainBitmap.close();
+      this.terrainBitmap = null;
+    }
+    this.decalCtx?.clearRect(0, 0, TERRAIN_BUF_W, TERRAIN_BUF_H);
+    this.losFanCache.clear();
+    this.losFanPending.clear();
   }
 
   private ensureTerrainBuffer(sim: DefiladeSim) {
-    if (this.bakedMapId === sim.mapId && this.bakedMarshCount === sim.marshes.length && this.terrainCanvas) return;
+    const bakeKey = `${sim.mapId}:${sim.marshes.length}`;
+    if (this.bakeKey === bakeKey && (this.terrainCanvas || this.terrainBitmap)) return;
     if (typeof document === 'undefined') return;
 
+    this.bakeKey = bakeKey;
+    if (this.terrainBitmap) {
+      this.terrainBitmap.close();
+      this.terrainBitmap = null;
+    }
     if (!this.terrainCanvas) {
       this.terrainCanvas = document.createElement('canvas');
       this.terrainCanvas.width = TERRAIN_BUF_W;
       this.terrainCanvas.height = TERRAIN_BUF_H;
       this.terrainCtx = this.terrainCanvas.getContext('2d');
     }
+    if (!this.decalCanvas) {
+      this.decalCanvas = document.createElement('canvas');
+      this.decalCanvas.width = TERRAIN_BUF_W;
+      this.decalCanvas.height = TERRAIN_BUF_H;
+      this.decalCtx = this.decalCanvas.getContext('2d');
+    }
+    this.decalCtx?.clearRect(0, 0, TERRAIN_BUF_W, TERRAIN_BUF_H);
     const ctx = this.terrainCtx;
     if (!ctx) return;
 
-    this.bakedMapId = sim.mapId;
-    this.bakedMarshCount = sim.marshes.length;
-    const theme = sim.map.theme;
+    const bakeData = terrainBakeDataFromSim(sim);
 
-    ctx.setTransform(1, 0, 0, 1, 0, 0);
-    ctx.clearRect(0, 0, TERRAIN_BUF_W, TERRAIN_BUF_H);
-
-    const img = ctx.createImageData(TERRAIN_BUF_W, TERRAIN_BUF_H);
-    const data = img.data;
-    const [br, bg, bb] = hexToRgb(theme.groundBase);
-    const [ar, ag, ab] = hexToRgb(theme.groundPatchA);
-    const [cr, cg, cb] = hexToRgb(theme.groundPatchB);
-    const seed =
-      sim.mapId === 'eastern_trenches'
-        ? 52
-        : sim.mapId === 'urban_crossroads'
-          ? 88
-          : sim.mapId === 'river_crossing'
-            ? 63
-            : sim.mapId === 'rail_yard'
-              ? 77
-              : 19;
-    const hasFrost = sim.mapId === 'eastern_trenches';
-
-    const cxMid = ISO_OFFSET_X * TERRAIN_SCALE;
-    const cyTop = ISO_OFFSET_Y * TERRAIN_SCALE;
-    const halfW = 5504 * TERRAIN_SCALE;
-    const halfH = 2752 * TERRAIN_SCALE;
-    const cyMid = cyTop + halfH;
-
-    for (let py = 0; py < TERRAIN_BUF_H; py += 2) {
-      const dyNorm = Math.abs(py - cyMid) / halfH;
-      if (dyNorm > 1.02) continue;
-      for (let px = 0; px < TERRAIN_BUF_W; px += 2) {
-        const dxNorm = Math.abs(px - cxMid) / halfW;
-        if (dxNorm + dyNorm > 1.01) continue;
-
-        const n1 = fbm(px * 0.014, py * 0.026, seed);
-        const n2 = fbm(px * 0.045, py * 0.08, seed + 101);
-        const grit = (hash2d(px, py, seed + 203) - 0.5) * 18;
-
-        let r = br + (ar - br) * clamp((n1 - 0.42) * 2.2, 0, 1) + (cr - br) * clamp((0.48 - n1) * 2.1, 0, 1);
-        let g = bg + (ag - bg) * clamp((n1 - 0.42) * 2.2, 0, 1) + (cg - bg) * clamp((0.48 - n1) * 2.1, 0, 1);
-        let b = bb + (ab - bb) * clamp((n1 - 0.42) * 2.2, 0, 1) + (cb - bb) * clamp((0.48 - n1) * 2.1, 0, 1);
-
-        const mudMask = clamp((n2 - 0.52) * 2.2, 0, 1);
-        r = r * (1 - mudMask * 0.25) + grit;
-        g = g * (1 - mudMask * 0.25) + grit;
-        b = b * (1 - mudMask * 0.25) + grit;
-
-        if (hasFrost && n1 > 0.57) {
-          const frost = clamp((n1 - 0.57) * 3.1, 0, 0.72);
-          r = r + (214 - r) * frost;
-          g = g + (218 - g) * frost;
-          b = b + (215 - b) * frost;
+    if (computeBridge.supported) {
+      // Offload the heavy fbm/terrain bake to the compute worker; paint a cheap flat
+      // ground fill now so the first frames are not blank, then swap in the ImageBitmap
+      // when the worker delivers it.
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.fillStyle = sim.map.theme.groundBase;
+      ctx.fillRect(0, 0, TERRAIN_BUF_W, TERRAIN_BUF_H);
+      computeBridge.requestTerrainBake(bakeData, TERRAIN_BUF_W, TERRAIN_BUF_H, (bitmap) => {
+        if (this.bakeKey !== bakeKey) {
+          bitmap.close();
+          return;
         }
-
-        const rr = clamp(Math.round(r), 0, 255);
-        const gg = clamp(Math.round(g), 0, 255);
-        const bb2 = clamp(Math.round(b), 0, 255);
-
-        for (let oy = 0; oy < 2 && py + oy < TERRAIN_BUF_H; oy++) {
-          for (let ox = 0; ox < 2 && px + ox < TERRAIN_BUF_W; ox++) {
-            const idx = ((py + oy) * TERRAIN_BUF_W + (px + ox)) * 4;
-            data[idx] = rr;
-            data[idx + 1] = gg;
-            data[idx + 2] = bb2;
-            data[idx + 3] = 255;
-          }
-        }
-      }
-    }
-    ctx.putImageData(img, 0, 0);
-
-    ctx.setTransform(TERRAIN_SCALE, 0, 0, TERRAIN_SCALE, 0, 0);
-    const cTop = worldToIso(0, 0);
-    const cRight = worldToIso(WORLD_W, 0);
-    const cBot = worldToIso(WORLD_W, WORLD_H);
-    const cLeft = worldToIso(0, WORLD_H);
-
-    ctx.save();
-    ctx.beginPath();
-    ctx.moveTo(cTop.x + ISO_OFFSET_X, cTop.y + ISO_OFFSET_Y);
-    ctx.lineTo(cRight.x + ISO_OFFSET_X, cRight.y + ISO_OFFSET_Y);
-    ctx.lineTo(cBot.x + ISO_OFFSET_X, cBot.y + ISO_OFFSET_Y);
-    ctx.lineTo(cLeft.x + ISO_OFFSET_X, cLeft.y + ISO_OFFSET_Y);
-    ctx.closePath();
-    ctx.clip();
-
-    ctx.globalAlpha = 0.08;
-    ctx.strokeStyle = '#181714';
-    ctx.lineWidth = 2.2;
-    for (let g = 400; g < WORLD_W; g += 400) {
-      const a = worldToIso(g, 0);
-      const b = worldToIso(g, WORLD_H);
-      ctx.beginPath();
-      ctx.moveTo(a.x + ISO_OFFSET_X, a.y + ISO_OFFSET_Y);
-      ctx.lineTo(b.x + ISO_OFFSET_X, b.y + ISO_OFFSET_Y);
-      ctx.stroke();
-
-      const c = worldToIso(0, g);
-      const d = worldToIso(WORLD_W, g);
-      ctx.beginPath();
-      ctx.moveTo(c.x + ISO_OFFSET_X, c.y + ISO_OFFSET_Y);
-      ctx.lineTo(d.x + ISO_OFFSET_X, d.y + ISO_OFFSET_Y);
-      ctx.stroke();
-    }
-
-    ctx.globalAlpha = 1;
-    for (const road of sim.map.roads) {
-      ctx.lineCap = 'round';
-      ctx.lineJoin = 'round';
-      ctx.strokeStyle = theme.roadBorder;
-      ctx.lineWidth = road.width * 1.18;
-      ctx.beginPath();
-      road.points.forEach((pt, idx) => {
-        const p = worldToIso(pt.x, pt.y);
-        if (idx === 0) ctx.moveTo(p.x + ISO_OFFSET_X, p.y + ISO_OFFSET_Y);
-        else ctx.lineTo(p.x + ISO_OFFSET_X, p.y + ISO_OFFSET_Y);
+        if (this.terrainBitmap) this.terrainBitmap.close();
+        this.terrainBitmap = bitmap;
       });
-      ctx.stroke();
-
-      ctx.strokeStyle = theme.roadColor;
-      ctx.lineWidth = road.width * 0.86;
-      ctx.stroke();
-
-      // Parallel worn tire & armored track ruts along road lanes
-      if (road.points.length >= 2) {
-        for (let ri = 0; ri < road.points.length - 1; ri++) {
-          const rp0 = worldToIso(road.points[ri].x, road.points[ri].y);
-          const rp1 = worldToIso(road.points[ri + 1].x, road.points[ri + 1].y);
-          const rdx = rp1.x - rp0.x;
-          const rdy = rp1.y - rp0.y;
-          const rlen = Math.hypot(rdx, rdy) || 1;
-          const rnx = (-rdy / rlen) * (road.width * 0.21);
-          const rny = (rdx / rlen) * (road.width * 0.21);
-          ctx.strokeStyle = 'rgba(26, 22, 18, 0.28)';
-          ctx.lineWidth = Math.max(2.5, road.width * 0.14);
-          ctx.beginPath();
-          ctx.moveTo(rp0.x + ISO_OFFSET_X + rnx, rp0.y + ISO_OFFSET_Y + rny);
-          ctx.lineTo(rp1.x + ISO_OFFSET_X + rnx, rp1.y + ISO_OFFSET_Y + rny);
-          ctx.moveTo(rp0.x + ISO_OFFSET_X - rnx, rp0.y + ISO_OFFSET_Y - rny);
-          ctx.lineTo(rp1.x + ISO_OFFSET_X - rnx, rp1.y + ISO_OFFSET_Y - rny);
-          ctx.stroke();
-        }
-      }
-
-      ctx.strokeStyle = 'rgba(224, 218, 200, 0.16)';
-      ctx.lineWidth = 2;
-      ctx.setLineDash([12, 16]);
-      ctx.stroke();
-      ctx.setLineDash([]);
+      return;
     }
 
-    // Procedural organic ground micro-details: damp mud puddles, grass/scrub tufts & field stones
-    const tuftColorA = sim.mapId === 'desert_ridge' ? 'rgba(138, 122, 82, 0.5)' : 'rgba(64, 78, 52, 0.56)';
-    const tuftColorB = sim.mapId === 'desert_ridge' ? 'rgba(112, 98, 66, 0.42)' : 'rgba(84, 96, 62, 0.45)';
-    for (let i = 0; i < 640; i++) {
-      const gx = 160 + hash2d(i, 11, seed) * (WORLD_W - 320);
-      const gy = 160 + hash2d(i, 29, seed) * (WORLD_H - 320);
-      const gp = worldToIso(gx, gy);
-      const px = gp.x + ISO_OFFSET_X;
-      const py = gp.y + ISO_OFFSET_Y;
-      const roll = hash2d(i, 53, seed);
-      if (roll < 0.16 && sim.mapId !== 'desert_ridge') {
-        // Subtle glossy rainwater mud puddle
-        const prx = 14 + hash2d(i, 71, seed) * 20;
-        const pry = prx * 0.48;
-        ctx.fillStyle = 'rgba(34, 42, 46, 0.34)';
-        ctx.beginPath();
-        ctx.ellipse(px, py, prx, pry, 0, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.fillStyle = 'rgba(148, 174, 188, 0.14)';
-        ctx.beginPath();
-        ctx.ellipse(px - prx * 0.2, py - pry * 0.18, prx * 0.55, pry * 0.42, 0, 0, Math.PI * 2);
-        ctx.fill();
-      } else if (roll < 0.78) {
-        // Clustered grass / steppe scrub blades
-        ctx.strokeStyle = i % 2 === 0 ? tuftColorA : tuftColorB;
-        ctx.lineWidth = 2.2;
-        ctx.beginPath();
-        for (let b = -1; b <= 1; b++) {
-          ctx.moveTo(px + b * 3, py);
-          ctx.lineTo(px + b * 5.5, py - 6 - (b === 0 ? 3 : 0));
-        }
-        ctx.stroke();
-      } else {
-        // Weathered field rock / rubble speck
-        ctx.fillStyle = 'rgba(118, 112, 102, 0.44)';
-        ctx.beginPath();
-        ctx.ellipse(px, py, 4.5, 2.5, 0, 0, Math.PI * 2);
-        ctx.fill();
-      }
-    }
-
-    // Rail Yard parallel gravel beds, wooden sleepers & iron tracks
-    if (sim.map.railTracks && sim.map.railTracks.length > 0) {
-      for (const track of sim.map.railTracks) {
-        if (track.points.length < 2) continue;
-        const p0 = worldToIso(track.points[0].x, track.points[0].y);
-        const p1 = worldToIso(track.points[1].x, track.points[1].y);
-        const dx = p1.x - p0.x;
-        const dy = p1.y - p0.y;
-        const len = Math.hypot(dx, dy) || 1;
-        const nx = (-dy / len) * 6;
-        const ny = (dx / len) * 6;
-
-        // Crushed stone ballast bed
-        ctx.strokeStyle = 'rgba(72, 68, 62, 0.72)';
-        ctx.lineWidth = 22;
-        ctx.beginPath();
-        ctx.moveTo(p0.x + ISO_OFFSET_X, p0.y + ISO_OFFSET_Y);
-        ctx.lineTo(p1.x + ISO_OFFSET_X, p1.y + ISO_OFFSET_Y);
-        ctx.stroke();
-
-        // Cross sleepers
-        ctx.strokeStyle = 'rgba(54, 42, 32, 0.85)';
-        ctx.lineWidth = 14;
-        ctx.setLineDash([4, 9]);
-        ctx.beginPath();
-        ctx.moveTo(p0.x + ISO_OFFSET_X, p0.y + ISO_OFFSET_Y);
-        ctx.lineTo(p1.x + ISO_OFFSET_X, p1.y + ISO_OFFSET_Y);
-        ctx.stroke();
-        ctx.setLineDash([]);
-
-        // Dual steel rails
-        ctx.strokeStyle = 'rgba(176, 182, 188, 0.72)';
-        ctx.lineWidth = 2;
-        ctx.beginPath();
-        ctx.moveTo(p0.x + ISO_OFFSET_X + nx, p0.y + ISO_OFFSET_Y + ny);
-        ctx.lineTo(p1.x + ISO_OFFSET_X + nx, p1.y + ISO_OFFSET_Y + ny);
-        ctx.moveTo(p0.x + ISO_OFFSET_X - nx, p0.y + ISO_OFFSET_Y - ny);
-        ctx.lineTo(p1.x + ISO_OFFSET_X - nx, p1.y + ISO_OFFSET_Y - ny);
-        ctx.stroke();
-      }
-    }
-
-    // Bake Armor-Trapping Marshlands & Deep Mud Bogs (wet olive-teal pools, dark peat rings & marsh reeds)
-    if (sim.marshes && sim.marshes.length > 0) {
-      ctx.save();
-      for (let mi = 0; mi < sim.marshes.length; mi++) {
-        const m = sim.marshes[mi];
-        const mp = worldToIso(m.x, m.y);
-        const cx = mp.x + ISO_OFFSET_X;
-        const cy = mp.y + ISO_OFFSET_Y;
-        const rx = m.rx * 0.88;
-        const ry = m.ry * 0.45;
-        // Outer damp peat mud halo
-        ctx.fillStyle = sim.mapId === 'desert_ridge' ? 'rgba(84, 78, 56, 0.62)' : 'rgba(38, 46, 33, 0.72)';
-        ctx.beginPath();
-        ctx.ellipse(cx, cy, rx * 1.06, ry * 1.06, 0, 0, Math.PI * 2);
-        ctx.fill();
-        // Murky marsh water & olive bog basin
-        ctx.fillStyle = sim.mapId === 'desert_ridge' ? 'rgba(72, 82, 66, 0.56)' : 'rgba(34, 62, 58, 0.68)';
-        ctx.beginPath();
-        ctx.ellipse(cx, cy, rx * 0.86, ry * 0.84, 0, 0, Math.PI * 2);
-        ctx.fill();
-        // Stagnant reflective pools inside bog
-        ctx.fillStyle = 'rgba(78, 118, 114, 0.34)';
-        ctx.beginPath();
-        ctx.ellipse(cx - rx * 0.24, cy - ry * 0.14, rx * 0.36, ry * 0.28, 0, 0, Math.PI * 2);
-        ctx.ellipse(cx + rx * 0.28, cy + ry * 0.18, rx * 0.3, ry * 0.24, 0, 0, Math.PI * 2);
-        ctx.fill();
-        // Dashed bog contour border & reed tufts
-        ctx.strokeStyle = 'rgba(116, 146, 118, 0.38)';
-        ctx.lineWidth = 2.6;
-        ctx.setLineDash([8, 8]);
-        ctx.beginPath();
-        ctx.ellipse(cx, cy, rx * 0.96, ry * 0.96, 0, 0, Math.PI * 2);
-        ctx.stroke();
-        ctx.setLineDash([]);
-        ctx.strokeStyle = 'rgba(94, 118, 68, 0.72)';
-        ctx.lineWidth = 2.4;
-        for (let r = 0; r < 14; r++) {
-          const ang = (r / 14) * Math.PI * 2 + mi * 0.5;
-          const distF = 0.28 + (r % 3) * 0.22;
-          const rpx = cx + Math.cos(ang) * rx * distF;
-          const rpy = cy + Math.sin(ang) * ry * distF;
-          ctx.beginPath();
-          ctx.moveTo(rpx - 3, rpy);
-          ctx.lineTo(rpx - 5, rpy - 9);
-          ctx.moveTo(rpx, rpy);
-          ctx.lineTo(rpx + 1, rpy - 11);
-          ctx.moveTo(rpx + 3, rpy);
-          ctx.lineTo(rpx + 6, rpy - 8);
-          ctx.stroke();
-        }
-      }
-      ctx.restore();
-    }
-
-    // Bake topographic elevation hills & commanding rocky plateaus with terraced cliff ledges & contour lines
-    if (sim.map.hills && sim.map.hills.length > 0) {
-      for (const hill of sim.map.hills) {
-        const hp = worldToIso(hill.x, hill.y);
-        const cx = hp.x + ISO_OFFSET_X;
-        const cy = hp.y + ISO_OFFSET_Y;
-        const rx = hill.rx * 0.86;
-        const ry = hill.ry * 0.44;
-        const rings = hill.isPlateau ? 3 : hill.tier >= 2 ? 3 : 2;
-        ctx.save();
-        for (let rIdx = 0; rIdx < rings; rIdx++) {
-          const scale = hill.isPlateau ? 1 - rIdx * 0.19 : 1 - rIdx * 0.28;
-          const lift = rIdx * (hill.isPlateau ? 13 : 10);
-          // Shaded SE slope / terraced mesa cliff drop
-          ctx.fillStyle = hill.isPlateau
-            ? `rgba(24, 21, 18, ${0.28 + rIdx * 0.08})`
-            : `rgba(18, 16, 13, ${0.14 + rIdx * 0.04})`;
-          ctx.beginPath();
-          ctx.ellipse(
-            cx + (hill.isPlateau ? 11 : 8),
-            cy + (hill.isPlateau ? 11 : 7) - lift,
-            rx * scale,
-            ry * scale,
-            0,
-            0,
-            Math.PI * 2
-          );
-          ctx.fill();
-          // Sunlit plateau cap or grassy hill step
-          ctx.fillStyle = hill.isPlateau
-            ? sim.mapId === 'desert_ridge'
-              ? `rgba(206, 182, 138, ${0.26 + rIdx * 0.1})`
-              : `rgba(154, 156, 136, ${0.22 + rIdx * 0.09})`
-            : sim.mapId === 'desert_ridge'
-              ? `rgba(196, 174, 132, ${0.16 + rIdx * 0.08})`
-              : `rgba(148, 156, 122, ${0.14 + rIdx * 0.07})`;
-          ctx.beginPath();
-          ctx.ellipse(cx, cy - lift, rx * scale, ry * scale, 0, 0, Math.PI * 2);
-          ctx.fill();
-          // Crisp topographic contour ring / rocky escarpment rim
-          ctx.strokeStyle = hill.isPlateau
-            ? `rgba(228, 218, 192, ${0.34 + rIdx * 0.1})`
-            : `rgba(218, 212, 188, ${0.22 + rIdx * 0.08})`;
-          ctx.lineWidth = hill.isPlateau ? 3.2 : 2.4;
-          ctx.setLineDash(hill.isPlateau || rIdx === rings - 1 ? [] : [10, 8]);
-          ctx.stroke();
-          ctx.setLineDash([]);
-        }
-        ctx.restore();
-      }
-    }
-
-    // Bake shaded moss/leaf-litter floor beneath real concealing forest groves
-    if (sim.map.forests && sim.map.forests.length > 0) {
-      ctx.save();
-      for (const f of sim.map.forests) {
-        const fp = worldToIso(f.x, f.y);
-        const cx = fp.x + ISO_OFFSET_X;
-        const cy = fp.y + ISO_OFFSET_Y;
-        const rx = f.rx * 0.92;
-        const ry = f.ry * 0.47;
-        ctx.fillStyle = sim.mapId === 'desert_ridge' ? 'rgba(62, 68, 42, 0.42)' : 'rgba(26, 39, 25, 0.56)';
-        ctx.beginPath();
-        ctx.ellipse(cx, cy, rx, ry, 0, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.strokeStyle = 'rgba(46, 66, 40, 0.45)';
-        ctx.lineWidth = 4;
-        ctx.stroke();
-      }
-      ctx.restore();
-    }
-
-    for (const cov of sim.covers) {
-      if (cov.kind === 'crater') {
-        this.stampCrater(ctx, cov.x, cov.y, cov.radius);
-      } else if (cov.kind === 'building') {
-        const p = worldToIso(cov.x, cov.y);
-        const bw = (cov.width || 56) * 0.72;
-        const bh = (cov.height || 46) * 0.42;
-        ctx.fillStyle = 'rgba(42, 41, 38, 0.45)';
-        ctx.beginPath();
-        ctx.ellipse(p.x + ISO_OFFSET_X, p.y + ISO_OFFSET_Y, bw, bh, 0, 0, Math.PI * 2);
-        ctx.fill();
-      }
-    }
-
-    ctx.restore();
-
-    ctx.strokeStyle = 'rgba(210, 198, 170, 0.32)';
-    ctx.lineWidth = 3;
-    ctx.beginPath();
-    ctx.moveTo(cTop.x + ISO_OFFSET_X, cTop.y + ISO_OFFSET_Y);
-    ctx.lineTo(cRight.x + ISO_OFFSET_X, cRight.y + ISO_OFFSET_Y);
-    ctx.lineTo(cBot.x + ISO_OFFSET_X, cBot.y + ISO_OFFSET_Y);
-    ctx.lineTo(cLeft.x + ISO_OFFSET_X, cLeft.y + ISO_OFFSET_Y);
-    ctx.closePath();
-    ctx.stroke();
+    // Synchronous main-thread fallback (tests / no worker support)
+    paintTerrainBake(ctx, bakeData);
   }
 
   private flushDecals(sim: DefiladeSim) {
-    if (!this.terrainCtx || sim.decalQueue.length === 0) return;
-    const ctx = this.terrainCtx;
+    if (sim.decalQueue.length === 0) return;
+    const ctx = computeBridge.supported ? this.decalCtx : this.terrainCtx;
+    if (!ctx) return;
     ctx.setTransform(TERRAIN_SCALE, 0, 0, TERRAIN_SCALE, 0, 0);
     while (sim.decalQueue.length > 0) {
       const ev = sim.decalQueue.shift()!;
       if (ev.kind === 'crater') {
-        this.stampCrater(ctx, ev.x, ev.y, ev.radius);
+        stampCrater(ctx, ev.x, ev.y, ev.radius);
       } else if (ev.kind === 'scorch') {
         const p = worldToIso(ev.x, ev.y);
         ctx.save();
@@ -520,26 +170,6 @@ export class IsometricRenderer {
     }
   }
 
-  private stampCrater(ctx: CanvasRenderingContext2D, wx: number, wy: number, radius: number) {
-    const p = worldToIso(wx, wy);
-    const cx = p.x + ISO_OFFSET_X;
-    const cy = p.y + ISO_OFFSET_Y;
-    ctx.save();
-    ctx.fillStyle = 'rgba(98, 84, 65, 0.72)';
-    ctx.beginPath();
-    ctx.ellipse(cx, cy, radius * 1.24, radius * 0.62, 0, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.fillStyle = 'rgba(26, 22, 18, 0.88)';
-    ctx.beginPath();
-    ctx.ellipse(cx, cy + 1, radius * 0.88, radius * 0.44, 0, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.fillStyle = 'rgba(14, 12, 10, 0.92)';
-    ctx.beginPath();
-    ctx.ellipse(cx, cy + 2, radius * 0.5, radius * 0.25, 0, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.restore();
-  }
-
   public render(
     ctx: CanvasRenderingContext2D,
     sim: DefiladeSim,
@@ -560,7 +190,8 @@ export class IsometricRenderer {
     ctx.fillStyle = sim.lighting === 'night' && sim.phase !== 'title' ? '#090d14' : sim.map.theme.ambientSky;
     ctx.fillRect(0, 0, viewportW, viewportH);
 
-    if (this.terrainCanvas) {
+    const terrainBase: CanvasImageSource | null = this.terrainBitmap ?? this.terrainCanvas;
+    if (terrainBase) {
       const halfIsoW = (viewportW * 0.5) / camera.zoom;
       const halfIsoH = (viewportH * 0.5) / camera.zoom;
       const isoLeft = clamp(camera.x - halfIsoW + ISO_OFFSET_X - 8, 0, ISO_SPAN_W);
@@ -572,17 +203,16 @@ export class IsometricRenderer {
       if (isoW > 2 && isoH > 2) {
         const dx = (isoLeft - ISO_OFFSET_X - camera.x) * camera.zoom + viewportW * 0.5 + camera.shakeX;
         const dy = (isoTop - ISO_OFFSET_Y - camera.y) * camera.zoom + viewportH * 0.5 + camera.shakeY;
-        ctx.drawImage(
-          this.terrainCanvas,
-          isoLeft * TERRAIN_SCALE,
-          isoTop * TERRAIN_SCALE,
-          isoW * TERRAIN_SCALE,
-          isoH * TERRAIN_SCALE,
-          dx,
-          dy,
-          isoW * camera.zoom,
-          isoH * camera.zoom
-        );
+        const sx = isoLeft * TERRAIN_SCALE;
+        const sy = isoTop * TERRAIN_SCALE;
+        const sw = isoW * TERRAIN_SCALE;
+        const sh = isoH * TERRAIN_SCALE;
+        const dw = isoW * camera.zoom;
+        const dh = isoH * camera.zoom;
+        ctx.drawImage(terrainBase, sx, sy, sw, sh, dx, dy, dw, dh);
+        if (this.decalCanvas && computeBridge.supported) {
+          ctx.drawImage(this.decalCanvas, sx, sy, sw, sh, dx, dy, dw, dh);
+        }
       }
     }
 
@@ -597,6 +227,9 @@ export class IsometricRenderer {
     }
 
     this.drawFrontlineAndSectorRings(ctx, sim, camera, viewportW, viewportH);
+    if (sim.showDefenseDebug && sim.defensePlan) {
+      this.drawDefenseDebug(ctx, sim, camera, viewportW, viewportH);
+    }
 
     const cullPad = 200;
     const isOnScreen = (wx: number, wy: number) => {
@@ -604,7 +237,19 @@ export class IsometricRenderer {
       return sp.x >= -cullPad && sp.x <= viewportW + cullPad && sp.y >= -cullPad && sp.y <= viewportH + cullPad;
     };
 
-    for (const c of sim.covers) {
+    // Viewport world-AABB cover culling through the simulation's spatial hash
+    const vc0 = screenToWorld(0, 0, camera, viewportW, viewportH);
+    const vc1 = screenToWorld(viewportW, 0, camera, viewportW, viewportH);
+    const vc2 = screenToWorld(0, viewportH, camera, viewportW, viewportH);
+    const vc3 = screenToWorld(viewportW, viewportH, camera, viewportW, viewportH);
+    const visibleCovers = sim.queryCoversRect(
+      Math.min(vc0.x, vc1.x, vc2.x, vc3.x) - cullPad,
+      Math.min(vc0.y, vc1.y, vc2.y, vc3.y) - cullPad,
+      Math.max(vc0.x, vc1.x, vc2.x, vc3.x) + cullPad,
+      Math.max(vc0.y, vc1.y, vc2.y, vc3.y) + cullPad
+    );
+
+    for (const c of visibleCovers) {
       if (c.hp <= 0) continue;
       if (
         c.kind === 'trench' ||
@@ -667,7 +312,7 @@ export class IsometricRenderer {
     type DrawItem = { depth: number; draw: () => void };
     const queue: DrawItem[] = [];
 
-    for (const c of sim.covers) {
+    for (const c of visibleCovers) {
       if (
         (c.hp <= 0 && !c.destroyed) ||
         c.kind === 'trench' ||
@@ -737,7 +382,7 @@ export class IsometricRenderer {
       this.drawForestCanopies(ctx, sim, camera, viewportW, viewportH);
     }
 
-    for (const c of sim.covers) {
+    for (const c of visibleCovers) {
       if (c.kind === 'drone_net' && c.hp > 0) {
         const mx = c.x2 !== undefined ? (c.x + c.x2) * 0.5 : c.x;
         const my = c.y2 !== undefined ? (c.y + c.y2) * 0.5 : c.y;
@@ -1168,26 +813,63 @@ export class IsometricRenderer {
           ctx.stroke();
         }
         if (i < 4 && range > 40) {
-          const rays = computeLosFan(
-            u.x,
-            u.y,
-            Math.min(range, 360),
-            u.preferredFacing ?? u.facing,
-            u.firingArcHalfAngle,
-            28,
-            sim.covers,
-            sim.smokes,
-            u.garrisonedInId
-          );
-          for (const ray of rays) {
-            const hp = worldToScreen(ray.clearEnd.x, ray.clearEnd.y, 0, camera, vw, vh);
-            ctx.strokeStyle = ray.blocked ? 'rgba(239, 68, 68, 0.36)' : 'rgba(92, 214, 154, 0.24)';
+          const fanFacing = u.preferredFacing ?? u.facing;
+          const fanKey = `${Math.round(u.x)},${Math.round(u.y)},${Math.round(fanFacing * 114.6)}`;
+          if (this.losFanCache.size > 8) {
+            this.losFanCache.clear();
+            this.losFanPending.clear();
+          }
+          let entry = this.losFanCache.get(u.id);
+          if (entry && entry.key !== fanKey) entry = undefined;
+          if (computeBridge.supported) {
+            if (!entry) {
+              if (this.losFanPending.get(u.id) !== fanKey) {
+                this.losFanPending.set(u.id, fanKey);
+                computeBridge.requestLosFan({
+                  unitKey: u.id,
+                  originX: u.x,
+                  originY: u.y,
+                  range: Math.min(range, 360),
+                  facing: fanFacing,
+                  halfAngle: u.firingArcHalfAngle,
+                  rayCount: 28,
+                  ignoreCoverId: u.garrisonedInId,
+                });
+              }
+            }
+          }
+          if (!entry) {
+            const rays = computeLosFan(
+              u.x,
+              u.y,
+              Math.min(range, 360),
+              fanFacing,
+              u.firingArcHalfAngle,
+              28,
+              sim.covers,
+              sim.smokes,
+              u.garrisonedInId
+            );
+            const packed = new Float32Array(rays.length * 3);
+            for (let ri = 0; ri < rays.length; ri++) {
+              packed[ri * 3] = rays[ri].clearEnd.x;
+              packed[ri * 3 + 1] = rays[ri].clearEnd.y;
+              packed[ri * 3 + 2] = rays[ri].blocked ? 1 : 0;
+            }
+            entry = { key: fanKey, rays: packed };
+            this.losFanCache.set(u.id, entry);
+          }
+          const fanRays = entry.rays;
+          for (let ri = 0; ri < fanRays.length; ri += 3) {
+            const rayBlocked = fanRays[ri + 2] === 1;
+            const hp = worldToScreen(fanRays[ri], fanRays[ri + 1], 0, camera, vw, vh);
+            ctx.strokeStyle = rayBlocked ? 'rgba(239, 68, 68, 0.36)' : 'rgba(92, 214, 154, 0.24)';
             ctx.lineWidth = 1.2;
             ctx.beginPath();
             ctx.moveTo(p.x, p.y);
             ctx.lineTo(hp.x, hp.y);
             ctx.stroke();
-            if (ray.blocked) {
+            if (rayBlocked) {
               ctx.fillStyle = 'rgba(239, 68, 68, 0.72)';
               ctx.beginPath();
               ctx.arc(hp.x, hp.y, 2.2 * z, 0, Math.PI * 2);
@@ -1838,6 +1520,145 @@ export class IsometricRenderer {
     ctx.lineTo(b.x, b.y);
     ctx.stroke();
     ctx.setLineDash([]);
+    ctx.restore();
+  }
+
+  private drawDefenseDebug(
+    ctx: CanvasRenderingContext2D,
+    sim: DefiladeSim,
+    camera: CameraState,
+    vw: number,
+    vh: number
+  ) {
+    const plan = sim.defensePlan!;
+    const z = camera.zoom;
+    const stateColor = (id: string) => {
+      const st = sim.spMonitor.stateOf(id);
+      return st === 'lost' ? '#ef4444' : st === 'contested' ? '#f59e0b' : '#4ade80';
+    };
+
+    ctx.save();
+
+    // Avenues per chassis
+    const chassisColor: Record<string, string> = {
+      infantry: 'rgba(96, 165, 250, 0.55)',
+      wheeled: 'rgba(250, 204, 21, 0.5)',
+      tracked: 'rgba(248, 113, 113, 0.5)',
+    };
+    for (const ave of plan.avenues) {
+      ctx.strokeStyle = chassisColor[ave.chassis] ?? 'rgba(148, 163, 184, 0.5)';
+      ctx.lineWidth = Math.max(1.2, 2 * z);
+      ctx.setLineDash([10 * z, 6 * z]);
+      ctx.beginPath();
+      ave.points.forEach((pt, i) => {
+        const sp = worldToScreen(pt.x, pt.y, 0, camera, vw, vh);
+        if (i === 0) ctx.moveTo(sp.x, sp.y);
+        else ctx.lineTo(sp.x, sp.y);
+      });
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
+
+    // Sectors: reserve hubs
+    for (const sec of plan.sectors) {
+      const p = worldToScreen(sec.reserveHub.x, sec.reserveHub.y, 0, camera, vw, vh);
+      ctx.strokeStyle = 'rgba(147, 197, 253, 0.7)';
+      ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, 26 * z, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.fillStyle = 'rgba(147, 197, 253, 0.9)';
+      ctx.font = `${Math.max(9, 11 * z)}px monospace`;
+      ctx.fillText(sec.name, p.x + 8 * z, p.y - 8 * z);
+    }
+
+    // Strongpoints: radius ring + tier label, colored by state; slot heatmap dots
+    for (const sp of plan.strongpoints) {
+      const p = worldToScreen(sp.x, sp.y, 0, camera, vw, vh);
+      const r = sp.radius * z;
+      ctx.strokeStyle = stateColor(sp.id);
+      ctx.lineWidth = Math.max(1.4, 2.2 * z);
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, r, 0, Math.PI * 2);
+      ctx.stroke();
+
+      // Expected threat bearing ray
+      const tip = worldToScreen(
+        sp.x + Math.cos(sp.expectedThreatBearing) * (sp.radius + 40),
+        sp.y + Math.sin(sp.expectedThreatBearing) * (sp.radius + 40),
+        0,
+        camera,
+        vw,
+        vh
+      );
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.4)';
+      ctx.lineWidth = 1;
+      ctx.setLineDash([4, 4]);
+      ctx.beginPath();
+      ctx.moveTo(p.x, p.y);
+      ctx.lineTo(tip.x, tip.y);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      ctx.fillStyle = stateColor(sp.id);
+      ctx.font = `${Math.max(9, 12 * z)}px monospace`;
+      ctx.fillText(`T${sp.tier} ${sp.label}`, p.x - 14 * z, p.y - r - 5 * z);
+
+      for (const slot of sp.garrisonSlots) {
+        const q = worldToScreen(slot.x, slot.y, 0, camera, vw, vh);
+        const heat = Math.min(1, Math.max(0, slot.score * 2.4));
+        ctx.fillStyle = `rgba(${Math.round(255 - heat * 200)}, ${Math.round(60 + heat * 160)}, 60, 0.75)`;
+        ctx.beginPath();
+        ctx.arc(q.x, q.y, Math.max(2, 3.4 * z), 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      // fallbackTo chain link
+      if (sp.fallbackTo) {
+        const fb = plan.strongpoints.find((s) => s.id === sp.fallbackTo);
+        if (fb) {
+          const q = worldToScreen(fb.x, fb.y, 0, camera, vw, vh);
+          ctx.strokeStyle = 'rgba(148, 163, 184, 0.45)';
+          ctx.lineWidth = 1;
+          ctx.setLineDash([3, 5]);
+          ctx.beginPath();
+          ctx.moveTo(p.x, p.y);
+          ctx.lineTo(q.x, q.y);
+          ctx.stroke();
+          ctx.setLineDash([]);
+        }
+      }
+    }
+
+    // Counterattack arrows by phase
+    const phaseColor: Record<string, string> = {
+      stage: '#94a3b8',
+      support: '#f0c76e',
+      assault: '#ef4444',
+      consolidate: '#4ade80',
+      abort: '#6b7280',
+    };
+    for (const task of sim.caManager.tasks) {
+      const sp = plan.strongpoints.find((s) => s.id === task.strongpointId);
+      if (!sp) continue;
+      const from = worldToScreen(sp.x, sp.y, 0, camera, vw, vh);
+      const to = worldToScreen(task.targetPos.x, task.targetPos.y, 0, camera, vw, vh);
+      ctx.strokeStyle = phaseColor[task.phase] ?? '#fff';
+      ctx.lineWidth = Math.max(1.6, 2.6 * z);
+      ctx.beginPath();
+      ctx.moveTo(from.x, from.y);
+      ctx.lineTo(to.x, to.y);
+      ctx.stroke();
+      const ang = Math.atan2(to.y - from.y, to.x - from.x);
+      ctx.beginPath();
+      ctx.moveTo(to.x, to.y);
+      ctx.lineTo(to.x - 9 * z * Math.cos(ang - 0.4), to.y - 9 * z * Math.sin(ang - 0.4));
+      ctx.lineTo(to.x - 9 * z * Math.cos(ang + 0.4), to.y - 9 * z * Math.sin(ang + 0.4));
+      ctx.closePath();
+      ctx.fillStyle = phaseColor[task.phase] ?? '#fff';
+      ctx.fill();
+    }
+
     ctx.restore();
   }
 

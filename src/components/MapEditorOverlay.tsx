@@ -1,10 +1,12 @@
 import React from 'react';
 import {
+  ALL_BUILDING_STYLES,
   BUILDING_CATEGORIES,
   BUILDING_SPECS,
   getBuildingsByCategory,
 } from '../game/buildings';
 import type { BuildingCategory, BuildingStyle, MapEditorBrush } from '../game/types';
+import { downloadBuildingAtlas } from '../game/buildingAtlas';
 import { TacticalIcon, type TacticalIconName } from './TacticalIcons';
 
 interface MapEditorOverlayProps {
@@ -74,7 +76,7 @@ export function MapEditorOverlay({
       ? `Drawing ${activeBrush.replace('_', ' ')} (${polylineVertexCount} pts) · Click next corner · Double-click / Enter to build · Backspace undo · RMB cancel`
       : `Click-drag a line OR click multi-point corners to draw ${activeBrush.replace('_', ' ')} · Endpoints auto-snap · ${customCount} features`
     : activeBrush === 'building'
-      ? `LMB to place ${activeSpec.label} · Q/E cycle 18 building styles · ${activeSpec.tacticalNote}`
+      ? `LMB to place ${activeSpec.label} · Q/E cycle ${ALL_BUILDING_STYLES.length} building styles · ${activeSpec.tacticalNote}`
       : isRotatable
         ? `LMB to place ${activeBrush.replace('_', ' ')} · Press R or Shift+Wheel to rotate · WASD / MMB pan · ${customCount} features`
         : `LMB click/drag to place ${activeBrush.replace('_', ' ')} · WASD / MMB pan · Scroll zoom · ${customCount} features on map`;
@@ -97,6 +99,15 @@ export function MapEditorOverlay({
         </div>
 
         <div className="pointer-events-auto flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => {
+              void downloadBuildingAtlas();
+            }}
+            className="border border-[#3d4a55] bg-[#11171c]/95 px-3 py-2 font-display text-xs font-bold tracking-[0.12em] uppercase text-[#a9c7dd] hover:border-[#5f8dab] transition cursor-pointer whitespace-nowrap"
+          >
+            Export Atlas
+          </button>
           <button
             type="button"
             onClick={onResetTerrain}
